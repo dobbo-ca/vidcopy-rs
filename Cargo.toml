@@ -1,0 +1,10 @@
+[package]
+name = "vidcopy"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.99"
+license = "MIT"
+description = "Viewer copies of phone videos: frame-rate, timing and size rules, in pure Rust."
+publish = false
+
+[dependencies]
