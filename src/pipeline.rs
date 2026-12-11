@@ -596,8 +596,6 @@ fn check_format(info: &hevc::Info) -> Result<(), Error> {
     Ok(())
 }
 
-/// The colour codes the copy takes: primaries 1 and 9, transfer 1, 13, 14, 15 and 18, matrix 1
-/// and 9.
 /// The source short side must be in 16..=2160 (the allow-list's size row).
 fn check_short_side(w: u32, h: u32) -> Result<(), Error> {
     if (16..=2160).contains(&w.min(h)) {
@@ -607,6 +605,8 @@ fn check_short_side(w: u32, h: u32) -> Result<(), Error> {
     }
 }
 
+/// The colour codes the copy takes: primaries 1 and 9, transfer 1, 13, 14, 15 and 18, matrix 1
+/// and 9.
 fn colour_allowed(v: &hevc::Vui) -> bool {
     matches!(v.colour_primaries, 1 | 9)
         && matches!(v.transfer_characteristics, 1 | 13 | 14 | 15 | 18)
