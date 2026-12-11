@@ -1,10 +1,43 @@
 # Testing
 
-CI (`.github/workflows/ci.yml`) has one job, `test`, on a GitHub-hosted `ubuntu-24.04` runner,
-built from `.github/ci/Dockerfile`: `cargo fmt --check`, `cargo clippy --all-targets -- -D
-warnings` and `cargo test`. Non-test code also denies `unwrap`, `expect`, `panic`, unchecked
-indexing and unchecked arithmetic (`src/lib.rs`). The git dependencies are fetched in their own
-image layer (`cargo fetch --locked`); every check after it runs offline.
+CI (`.github/workflows/ci.yml`) has two jobs on GitHub-hosted `ubuntu-24.04` runners, both
+built from `.github/ci/Dockerfile`. `test`: `cargo fmt --check`, `cargo clippy --all-targets
+--all-features -- -D warnings` and `cargo test`. `pipeline`: the fixtures and the pipeline tests
+(Fixtures, below). Non-test code also denies `unwrap`, `expect`, `panic`, unchecked indexing and
+unchecked arithmetic (`src/lib.rs`). The git dependencies are fetched in their own image layer
+(`cargo fetch --locked`); every check after it runs offline.
+
+## Fixtures
+
+The pipeline tests read synthetic HEVC sources made in CI only, inside Docker, by one script,
+`tests/fixtures/make.sh`: ffmpeg's `testsrc2` encoded with libx265, from Debian 12 packages at a
+pinned snapshot (`ffmpeg` 7:5.1.3-1, `libx265-199` 3.5-2+b1; the `fixture-tools` stage). x265
+runs with no thread pool and one frame thread, and the MOV muxer is bit-exact, so the bytes are
+reproducible. Nothing is downloaded.
+
+| File | What | Expected |
+|---|---|---|
+| `m4.mov` | 1280x720 at 60, 2 s, 8-bit BT.709, B-frames, closed GOP of 60 | 60 frames, 640x360 at 30, level 2.1 |
+| `m4a.mov` | the same, all intra | the same |
+| `hdr.mov` | 640x360 at 30, 1 s, 10-bit HLG BT.2020, mastering display and light level SEI | 30 frames, MDCV and CLL metadata on every frame |
+| `pq.mov` | PQ transfer (16) | `Colour` |
+| `unspec.mov` | unspecified colour codes | `Colour` |
+| `two_video.mov` | two video tracks | `VideoTrackCount` |
+| `audio.mov` | video and PCM audio | `TrackType` (until audio is copied) |
+
+The script prints the SHA-256 of every file and checks them against `tests/fixtures/SHA256SUMS`.
+A mismatch fails the job. A file with no entry fails it too, with the computed sums printed: when
+the recipe or the pinned packages change on purpose, copy those lines into `SHA256SUMS`.
+
+The `pipeline` stage builds with the `fixtures` feature (the `[[test]]` needs it, so a plain
+`cargo test` skips it) and runs `tests/pipeline.rs` in release with `VIDCOPY_FIXTURES` set. The
+checks stay structural (vidgate-rs is the real gate): the copy parses back with isobmff as one
+fragmented `av01` track; its sample count is the kept count of `rate::plan` over the source;
+`dts[i] - dts[0]` equals the kept `pts[i] - pts[0]`, `cto` 0, every sample sync; `seq_level_idx`
+1; every sample starts with the same sequence header and decodes with av1 to one 640x360 key
+frame; the user data unregistered SEI is present as private metadata (type 6); the HDR copy has
+the MDCV and CLL bytes on every frame. The negative fixtures give their codes, and a
+`max_alloc` below 672 MiB is `LimitExceeded` with nothing written.
 
 ## Unit tests
 
@@ -37,6 +70,13 @@ image layer (`cargo fetch --locked`); every check after it runs offline.
 | `table` | `src/sei.rs` | dropped types give nothing; 5, 136, 147, 148 as private type 6 bytes; CLL byte for byte; T.35, frame packing and other types are `Sei`; the Dolby Vision T.35 prefix is `DolbyVision`; wrong CLL and MDCV sizes |
 | `persisting_state_and_order` | `src/sei.rs` | MDCV, CLL, private order; a CLL on a dropped picture is carried on the next kept one and its UDU is not; an error leaves the state unchanged |
 | `isobmff_mapping`, `hevc_mapping`, `av1_mapping`, `yuvscale_mapping` | `src/error.rs` | the error tables of [pipeline.md](pipeline.md) |
+| `budget_edge`, `thread_split` | `src/pipeline.rs` | the shares sum to 672 MiB, one byte less is `LimitExceeded`; the decode and encode thread split from 0 to 64 threads |
+| `colour_sets` | `src/pipeline.rs` | the allowed primaries, transfer and matrix codes; one outside each set is `Colour` |
+| `tkhd_and_clap_scaling` | `src/pipeline.rs` | 16.16 sizes scaled half up; `clap` scaled exactly and reduced; overflow is `ApertureBox` |
+| `fragment_cuts` | `src/pipeline.rs` | cuts every 2 s counted from the first kept `pts`, a negative one included |
+| `frame_budget` | `src/pipeline.rs` | 4K 10-bit to 1080p fits the frame share; a sample alone over it is `LimitExceeded` |
+| `shared_interleave` | `src/pipeline.rs` | two walks and sample reads on one shared reader match separate readers (a 40-sample fragmented file from the isobmff writer) |
+| `timeline_matches_plan` | `src/pipeline.rs` | the walk C keep or drop timeline equals `rate::plan` |
 
 ## Generated cases
 

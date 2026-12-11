@@ -1,9 +1,10 @@
 # AV1 pipeline: types and mappings
 
 The AV1 copy reads the source with isobmff-rs, decodes it with hevc-rs, scales it with
-yuvscale-rs, encodes it with av1-rs and writes a fragmented MP4 with isobmff-rs. This version
-has the pieces that need no pipeline: the dependencies, the call's types, the error mapping, the
-SEI mapping and the AV1 level table. The call itself, `encode_av1`, follows.
+yuvscale-rs, encodes it with av1-rs and writes a fragmented MP4 with isobmff-rs. The call is
+`encode_av1(src, av1_body, &Params, &Limits, &cancel) -> Result<Head, Error>`. This version
+copies the video only: a source with any other track, raw metadata boxes or `tapt` is refused
+(Probe, below) until the copy carries them.
 
 ## Dependencies
 
@@ -22,6 +23,65 @@ so the tree holds two isobmff copies. That is harmless: no isobmff type crosses 
 
 The stored copy is the head followed by the body the call writes. `Params` has only the fields
 the AV1 copy reads; there is no full-quality option until one is defined.
+
+## Order of operations
+
+One reader serves every walk; nothing grows with the length of the source.
+
+1. Budget and threads. `limits.max_alloc` below the shares' total is `LimitExceeded` before
+   anything is read. With `T = limits.max_threads`: `d = max(1, T/4)` threads decode (hevc) and
+   scale (yuvscale), `min(8, max(1, T - d))` encode (av1).
+2. Probe: `read_movie`, then the checks of Probe (below), the sample entry children, the `hvcC`
+   SPS (4:2:0, 8 or 10 bits, a VUI with allowed colour codes, a short side in `16..=2160`).
+3. Walk A, presentation order: `timing::end` and the rate classifier.
+4. Walk B, presentation order: `Keeper` gives the kept frames, `g_min` and `s_max`; then
+   `scale::size`, av1 `choose_level` on the copy's size and kept timing, and `ByteCap` for that
+   level.
+5. Edit list through isobmff `copy_edits` (a rate other than 1 is `EditListRate`); the copy's
+   first frame starts at the first kept `pts` plus its shift.
+6. Walk C, decode order: each sample goes to the hevc decoder; each output picture is checked
+   against a third walk of the presentation times (order, size, depth, colour codes equal to the
+   `hvcC` VUI), its SEI updates the `sei` state, and a dropped picture stops there. A kept one is
+   scaled (none when size and siting are unchanged), encoded all-intra by av1 inside
+   `ByteCap::push` with its metadata OBUs, and pushed to isobmff `MovieWriter`. A fragment is cut
+   when `floor((pts - p0) / 2 ts)` changes, `p0` the first kept `pts`.
+7. After the decoder flush: the output count must equal the sample count and every kept frame
+   must have been written (`Timing("timing: output count")`), then the writer returns the head.
+
+Each sample's duration is the next kept `pts` minus its own; the last one ends at
+`timing::end`. Sample flags are `video_flags(true, true, true)` (every sample is a sync
+sample). The `av01` entry keeps `pasp`, `mdcv`, `clli`, `amve` whole; `clap` and the `tkhd`
+size are scaled exactly; `colr` is `nclx` from the VUI.
+
+## Budgets
+
+| Share | `max_alloc` | Notes |
+|---|---|---|
+| demux | 64 MiB | isobmff reads; single boxes read whole at most 1 MiB |
+| decode | 256 MiB | hevc, its DPB the only picture queue |
+| scale | 32 MiB | yuvscale |
+| frames | 128 MiB | vidcopy's buffers: one source picture, the copy picture (8 and 16 bit), the largest sample |
+| encode | 160 MiB | av1, one frame at a time |
+| mux | 32 MiB | isobmff writer, one 2 s fragment |
+| total | 672 MiB | the least `max_alloc` a call accepts |
+
+## Probe
+
+| Source | Code |
+|---|---|
+| no video track, or more than one | `VideoTrackCount` |
+| any other track (audio included, for now) | `TrackType` |
+| `emsg`, `prft` | `PositionalBox` |
+| data after the last box | `Container` |
+| raw metadata boxes over 16 MiB | `MetadataSize` |
+| `udta`, `meta`, `uuid`, `tref` anywhere (for now) | `Container` |
+| `tapt` (for now) | `ApertureBox` |
+| `dvh1`, `dvhe` entry, a `dvcC`/`dvvC` child, or a NAL of type 62 or 63 in a sample (walk C) | `DolbyVision` |
+| an entry other than `hvc1`, `hev1` | `Codec` |
+| an entry child outside `hvcC colr pasp clap mdcv clli amve btrt fiel`, a repeated one, an ICC `colr`, an interlaced `fiel` | `SampleEntryBox` |
+| colour codes outside primaries {1, 9}, transfer {1, 13, 14, 15, 18}, matrix {1, 9}; no VUI | `Colour` |
+
+An absent chroma location counts as 0.
 
 ## Errors
 
