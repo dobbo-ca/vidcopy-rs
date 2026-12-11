@@ -160,7 +160,14 @@ pub fn encode_av1<R: Read + Seek, W: Write>(
     );
     let info = hevc::probe_hvcc(&hvcc, &hevc_limits)?;
     check_format(&info)?;
-    check_profile(info.profile_idc, &hvcc)?;
+    check_hvcc_profile(
+        &hvcc,
+        info.profile_space,
+        info.tier_flag,
+        info.profile_idc,
+        info.profile_compatibility_flags,
+    )?;
+    check_profile(info.profile_idc, info.profile_compatibility_flags)?;
     let vui = info.vui.ok_or(COLOUR)?;
     if !colour_allowed(&vui) || !colr_matches(entry.video.and_then(|v| v.colr), &vui) {
         return Err(COLOUR);
@@ -600,14 +607,28 @@ fn check_format(info: &hevc::Info) -> Result<(), Error> {
     Ok(())
 }
 
-/// Main or Main 10 by the H.265 Annex A.3 conformance rule: `general_profile_idc` 1 or 2, or
-/// `general_profile_compatibility_flag[1]` or `[2]` set. The flags are bytes 2..6 of the
-/// HEVCDecoderConfigurationRecord (ISO/IEC 14496-15 8.3.3.1), `flag[j]` bit `31 - j`.
-fn check_profile(profile_idc: u8, hvcc: &[u8]) -> Result<(), Error> {
-    let compat = hvcc
-        .get(2..6)
-        .and_then(|b| b.try_into().ok())
-        .map_or(0, u32::from_be_bytes);
+/// The `hvcC` profile bytes equal the SPS's: byte 1 `general_profile_space << 6 |
+/// general_tier_flag << 5 | general_profile_idc`, bytes 2..6 the compatibility flags, big
+/// endian (ISO/IEC 14496-15 8.3.3.1). A shorter record differs.
+fn check_hvcc_profile(
+    hvcc: &[u8],
+    space: u8,
+    tier: bool,
+    idc: u8,
+    flags: u32,
+) -> Result<(), Error> {
+    let mut sps = [(space << 6) | (u8::from(tier) << 5) | idc, 0, 0, 0, 0];
+    sps[1..].copy_from_slice(&flags.to_be_bytes());
+    if hvcc.get(1..6) == Some(&sps[..]) {
+        Ok(())
+    } else {
+        Err(ENTRY)
+    }
+}
+
+/// Main or Main 10 by the H.265 Annex A.3 conformance rule, from the SPS: `general_profile_idc`
+/// 1 or 2, or `general_profile_compatibility_flag[1]` or `[2]` set (`flag[j]` in bit `31 - j`).
+fn check_profile(profile_idc: u8, compat: u32) -> Result<(), Error> {
     if matches!(profile_idc, 1 | 2) || compat & 0x6000_0000 != 0 {
         Ok(())
     } else {
@@ -1355,23 +1376,40 @@ mod tests {
 
     #[test]
     fn profile_annex_a3() {
-        // hvcC bytes 0..6: version, profile byte, then the compatibility flags.
-        let hvcc = |flags: u32| {
-            let mut b = vec![1, 0];
-            b.extend(flags.to_be_bytes());
-            b
-        };
         let (f1, f2) = (1u32 << 30, 1u32 << 29);
-        assert_eq!(check_profile(4, &hvcc(f1)), Ok(()));
-        assert_eq!(check_profile(4, &hvcc(f2)), Ok(()));
-        assert_eq!(check_profile(4, &hvcc(0)), Err(CHROMA));
-        assert_eq!(check_profile(1, &hvcc(0)), Ok(()));
-        assert_eq!(check_profile(2, &hvcc(0)), Ok(()));
-        assert_eq!(check_profile(3, &hvcc(0)), Err(CHROMA));
+        assert_eq!(check_profile(4, f1), Ok(()));
+        assert_eq!(check_profile(4, f2), Ok(()));
+        assert_eq!(check_profile(4, 0), Err(CHROMA));
+        assert_eq!(check_profile(1, 0), Ok(()));
+        assert_eq!(check_profile(2, 0), Ok(()));
+        assert_eq!(check_profile(3, 0), Err(CHROMA));
         // Other flags (flag[0], flag[3], flag[4]) do not count.
         assert_eq!(
-            check_profile(4, &hvcc((1 << 31) | (1 << 28) | (1 << 27))),
+            check_profile(4, (1 << 31) | (1 << 28) | (1 << 27)),
             Err(CHROMA)
+        );
+    }
+
+    #[test]
+    fn hvcc_profile_against_sps() {
+        // hvcC bytes 0..6: version, space 2, tier, idc 1, flags 1 and 2.
+        let hvcc = [1, 0xa1, 0x60, 0, 0, 0, 0xff];
+        let flags = 0x6000_0000;
+        assert_eq!(check_hvcc_profile(&hvcc, 2, true, 1, flags), Ok(()));
+        assert_eq!(check_hvcc_profile(&hvcc, 0, true, 1, flags), Err(ENTRY));
+        assert_eq!(check_hvcc_profile(&hvcc, 2, false, 1, flags), Err(ENTRY));
+        assert_eq!(check_hvcc_profile(&hvcc, 2, true, 4, flags), Err(ENTRY));
+        assert_eq!(
+            check_hvcc_profile(&hvcc, 2, true, 1, 0x4000_0000),
+            Err(ENTRY)
+        );
+        assert_eq!(
+            check_hvcc_profile(&hvcc, 2, true, 1, 0x6000_0001),
+            Err(ENTRY)
+        );
+        assert_eq!(
+            check_hvcc_profile(&hvcc[..5], 2, true, 1, flags),
+            Err(ENTRY)
         );
     }
 

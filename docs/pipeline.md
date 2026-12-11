@@ -103,7 +103,8 @@ go where isobmff places them: top-level ones between `ftyp` and `moov`, `moov` c
 | a video entry width or height other than the SPS size after the conformance window | `SampleEntryBox` |
 | colour codes outside primaries {1, 9}, transfer {1, 13, 14, 15, 18}, matrix {1, 9}; no VUI | `Colour` |
 | an `nclx` or `nclc` `colr` whose primaries, transfer or matrix differ from the VUI's, or an `nclx` full-range flag other than `video_full_range_flag` | `Colour` |
-| neither Main nor Main 10 by H.265 Annex A.3: `general_profile_idc` not 1 or 2 and `general_profile_compatibility_flag[1]` and `[2]` both 0 (the flags read from `hvcC` bytes 2..6, ISO/IEC 14496-15 8.3.3.1; `flag[j]` is bit `31 - j`); not 4:2:0; luma and chroma depths that differ or are not 8 or 10 | `ChromaOrDepth` |
+| `hvcC` byte 1 (`general_profile_space`, `general_tier_flag`, `general_profile_idc`) or bytes 2..6 (the compatibility flags, ISO/IEC 14496-15 8.3.3.1) other than the SPS's | `SampleEntryBox` |
+| neither Main nor Main 10 by H.265 Annex A.3, from the SPS: `general_profile_idc` not 1 or 2 and `general_profile_compatibility_flag[1]` and `[2]` both 0; not 4:2:0; luma and chroma depths that differ or are not 8 or 10 | `ChromaOrDepth` |
 
 An absent chroma location counts as 0.
 

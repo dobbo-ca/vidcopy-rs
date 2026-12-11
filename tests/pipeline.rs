@@ -449,6 +449,21 @@ fn source_entry_disagrees() {
             "{at}"
         );
     }
+    // hvcC payload byte 1 (space, tier, idc) and byte 2 (flags 0 to 7) against the SPS: x265
+    // Main, idc 1, flag[3] clear. Setting flag[3], or idc 4, is SampleEntryBox.
+    let (hvcc, _) = entry_child(&src, b"hvcC");
+    assert_eq!(src[hvcc + 9], 1);
+    assert_eq!(src[hvcc + 10] & 0x10, 0);
+    for (at, byte) in [(10, src[hvcc + 10] | 0x10), (9, 4)] {
+        let mut f = src.clone();
+        f[hvcc + at] = byte;
+        let r = copy(&f, &cap360());
+        assert_eq!(
+            r.err(),
+            Some(Error::Unsupported(Unsupported::SampleEntryBox)),
+            "{at}"
+        );
+    }
     let src = fixture("m4a_full.mp4");
     let (colr, _) = entry_child(&src, b"colr");
     assert_eq!(&src[colr + 8..colr + 12], b"nclx");

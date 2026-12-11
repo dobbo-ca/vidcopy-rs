@@ -5,7 +5,7 @@ version = 4
 [[package]]
 name = "av1"
 version = "0.1.0"
-source = "git+https://github.com/dobbo-ca/av1-rs?rev=89e2182fe4c428e2dda2ba7ed39acc21288e4384#89e2182fe4c428e2dda2ba7ed39acc21288e4384"
+source = "git+https://github.com/dobbo-ca/av1-rs?rev=0496c61dfa5cdd4e5e21df7a35f4403b8748889f#0496c61dfa5cdd4e5e21df7a35f4403b8748889f"
 dependencies = [
  "isobmff",
 ]
@@ -44,7 +44,7 @@ checksum = "0e9c71c2167ca323c882b99918929403426e2373ea17242ff5653e0d5e1058be"
 [[package]]
 name = "hevc"
 version = "0.1.0"
-source = "git+https://github.com/dobbo-ca/hevc-rs?rev=779620a4144d54f7b2dbb089f41be5405ec6e941#779620a4144d54f7b2dbb089f41be5405ec6e941"
+source = "git+https://github.com/dobbo-ca/hevc-rs?rev=5269fca9d34408994241f144433e7d70792c89e2#5269fca9d34408994241f144433e7d70792c89e2"
 dependencies = [
  "isobmff",
 ]

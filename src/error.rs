@@ -53,7 +53,9 @@ pub enum Unsupported {
     PositionalBox,
     /// More than 16 MiB of raw metadata boxes.
     MetadataSize,
-    /// A sample entry child outside the allow-list, or an entry size other than the SPS size.
+    /// A sample entry child outside the allow-list, an entry size other than the SPS size, or
+    /// `hvcC` profile bytes (space, tier, `general_profile_idc`, compatibility flags) other than
+    /// the SPS's.
     SampleEntryBox,
     /// A `clap`, `tapt` or aperture that cannot be scaled.
     ApertureBox,
