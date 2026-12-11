@@ -182,9 +182,7 @@ picture.
 
 An SEI NAL unit that is not whole `sei_message()`s followed by exactly the 0x80 trailing byte
 is also `Unsupported(Sei)`: the decoder runs with `strict_sei`, so the copy never drops the
-messages after the fault. A picture hash that no check of the picture could use (a reserved
-`hash_type`, a wrong length, a second value of one type, no picture, past `max_metadata`) is refused
-the same way.
+messages after the fault.
 
 A decoded picture hash (132 in a suffix SEI NAL unit) that cannot be checked is `Unsupported(Sei)`
 too, also from `strict_sei`: two hashes of one `hash_type` with different values on a picture, a
