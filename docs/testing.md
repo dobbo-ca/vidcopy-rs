@@ -65,8 +65,9 @@ recipe's `mdcv` and `clli` bytes, and the copy's entry the same. The `m4a_full.m
 (ffmpeg's AAC `roll` group) renamed in place to each of `sdtp`, `padb`, `stdp`, `subs`, `stps`,
 `stsh`, `saiz` and `saio` is `SampleTable`. The `m4a.mov` entry's `nclc` `colr` with its
 primaries, transfer or matrix set to 9 is `Colour`, its width or height 2 larger is
-`SampleEntryBox`, and its `hvcC` with compatibility flag 3 set or `general_profile_idc` 4 (the
-SPS unchanged) is `SampleEntryBox`; the `m4a_full.mp4` `nclx` `colr` with the full-range bit
+`SampleEntryBox`, and its `hvcC` (x265 Main Intra: `general_profile_idc` 4, flag[4]) with
+compatibility flag 3 set, `general_profile_idc` 1, or the intra constraint flag clear (the SPS
+unchanged) is `SampleEntryBox`; the `m4a_full.mp4` `nclx` `colr` with the full-range bit
 set is `Colour`.
 Cancel set when the copy seeks to the third video sample of `m4_full.mp4` is `Cancelled`. The peak heap of the `m4.mov` and `m4_8s.mov`
 copies (body to a buffer reserved up front) is within 10%, and the 8 s copy has 4 fragments.
@@ -128,8 +129,8 @@ information only: no score fails the job, only a measurement that cannot run.
 | `budget_edge`, `thread_split` | `src/pipeline.rs` | the shares sum to 672 MiB, one byte less is `LimitExceeded`; the decode and encode thread split from 0 to 64 threads |
 | `colour_sets` | `src/pipeline.rs` | the allowed primaries, transfer and matrix codes; one outside each set is `Colour` |
 | `colr_against_vui` | `src/pipeline.rs` | an `nclx` or `nclc` `colr` equal to the VUI passes, one code off fails; the `nclx` range bit must equal `video_full_range_flag`, `nclc` has none; no `colr` passes |
-| `profile_annex_a3` | `src/pipeline.rs` | SPS values only: `general_profile_idc` 1 and 2 pass; 4 with compatibility flag 1 or 2 passes; 4 alone, 3 alone, and 4 with only flags 0, 3 and 4 are `ChromaOrDepth` |
-| `hvcc_profile_against_sps` | `src/pipeline.rs` | `hvcC` profile bytes equal to the SPS's pass; a profile space, tier flag, `general_profile_idc` or compatibility flag that differs, or a record shorter than 6 bytes, is `SampleEntryBox` |
+| `profile_annex_a3` | `src/pipeline.rs` | SPS values only: `general_profile_idc` 1 and 2 pass; 4 with compatibility flag 1 or 2 passes; 4 alone, 3 alone, and 4 with only flags 0, 3 and 4 and no constraint flags are `ChromaOrDepth`; idc 4 or flag[4] with the x265 Main Intra constraint flags passes, as does that row with `max_8bit` (Main 10 Intra) or `lower_bit_rate` clear; the Main 12 Intra row, or the row with `intra` clear, is `ChromaOrDepth` |
+| `hvcc_profile_against_sps` | `src/pipeline.rs` | `hvcC` bytes 1..13 equal to the SPS's pass; a profile space, tier flag, `general_profile_idc`, compatibility, constraint or level byte that differs, or a record shorter than 13 bytes, is `SampleEntryBox` |
 | `tkhd_and_clap_scaling` | `src/pipeline.rs` | 16.16 sizes scaled half up; `clap` scaled exactly and reduced; overflow is `ApertureBox` |
 | `fragment_cuts` | `src/pipeline.rs` | cuts every 2 s counted from the first kept `pts`, a negative one included; an audio decode time before a video `pts` across timescales, equal is not before |
 | `meta_iloc_file_offsets` | `src/pipeline.rs` | a top-level `meta` whose `iloc` (version 1) has an extent of construction method 0 is `Container`; method 1, and a top-level `udta`, pass the raw-box rules (the 40-sample test file appended with the box) |

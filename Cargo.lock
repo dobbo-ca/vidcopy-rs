@@ -44,7 +44,7 @@ checksum = "0e9c71c2167ca323c882b99918929403426e2373ea17242ff5653e0d5e1058be"
 [[package]]
 name = "hevc"
 version = "0.1.0"
-source = "git+https://github.com/dobbo-ca/hevc-rs?rev=5269fca9d34408994241f144433e7d70792c89e2#5269fca9d34408994241f144433e7d70792c89e2"
+source = "git+https://github.com/dobbo-ca/hevc-rs?rev=1e6aad750236d4269dc7f16298853ca01b6d8332#1e6aad750236d4269dc7f16298853ca01b6d8332"
 dependencies = [
  "isobmff",
 ]

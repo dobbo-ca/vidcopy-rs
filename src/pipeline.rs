@@ -166,8 +166,14 @@ pub fn encode_av1<R: Read + Seek, W: Write>(
         info.tier_flag,
         info.profile_idc,
         info.profile_compatibility_flags,
+        info.profile_constraint_flags,
+        info.level_idc,
     )?;
-    check_profile(info.profile_idc, info.profile_compatibility_flags)?;
+    check_profile(
+        info.profile_idc,
+        info.profile_compatibility_flags,
+        info.profile_constraint_flags,
+    )?;
     let vui = info.vui.ok_or(COLOUR)?;
     if !colour_allowed(&vui) || !colr_matches(entry.video.and_then(|v| v.colr), &vui) {
         return Err(COLOUR);
@@ -607,29 +613,41 @@ fn check_format(info: &hevc::Info) -> Result<(), Error> {
     Ok(())
 }
 
-/// The `hvcC` profile bytes equal the SPS's: byte 1 `general_profile_space << 6 |
-/// general_tier_flag << 5 | general_profile_idc`, bytes 2..6 the compatibility flags, big
-/// endian (ISO/IEC 14496-15 8.3.3.1). A shorter record differs.
+/// The `hvcC` bytes 1..13 equal the SPS's (ISO/IEC 14496-15 8.3.3.1): byte 1
+/// `general_profile_space << 6 | general_tier_flag << 5 | general_profile_idc`, bytes 2..6 the
+/// compatibility flags and bytes 6..12 the 48 constraint flags, big endian, and byte 12
+/// `general_level_idc`. A shorter record differs.
 fn check_hvcc_profile(
     hvcc: &[u8],
     space: u8,
     tier: bool,
     idc: u8,
-    flags: u32,
+    compat: u32,
+    constraint: u64,
+    level: u8,
 ) -> Result<(), Error> {
-    let mut sps = [(space << 6) | (u8::from(tier) << 5) | idc, 0, 0, 0, 0];
-    sps[1..].copy_from_slice(&flags.to_be_bytes());
-    if hvcc.get(1..6) == Some(&sps[..]) {
+    let [f0, f1, f2, f3] = compat.to_be_bytes();
+    let [_, _, c0, c1, c2, c3, c4, c5] = constraint.to_be_bytes();
+    let byte1 = (space << 6) | (u8::from(tier) << 5) | idc;
+    let sps = [byte1, f0, f1, f2, f3, c0, c1, c2, c3, c4, c5, level];
+    if hvcc.get(1..13) == Some(&sps[..]) {
         Ok(())
     } else {
         Err(ENTRY)
     }
 }
 
-/// Main or Main 10 by the H.265 Annex A.3 conformance rule, from the SPS: `general_profile_idc`
-/// 1 or 2, or `general_profile_compatibility_flag[1]` or `[2]` set (`flag[j]` in bit `31 - j`).
-fn check_profile(profile_idc: u8, compat: u32) -> Result<(), Error> {
-    if matches!(profile_idc, 1 | 2) || compat & 0x6000_0000 != 0 {
+/// Main, Main 10, Main Intra or Main 10 Intra by the H.265 conformance rules of A.3.2, A.3.3
+/// and A.3.5, from the SPS (`flag[j]` in bit `31 - j`, the constraint flags in bits 47..0):
+/// `general_profile_idc` 1 or `flag[1]`, 2 or `flag[2]`, or 4 or `flag[4]` with the constraint
+/// bits 43..36 (`max_12bit` to `one_picture_only`) equal to the Table A.2 row of Main Intra or
+/// of Main 10 Intra. Bit 35 (`lower_bit_rate`) may be either; the other bits are not compared.
+fn check_profile(profile_idc: u8, compat: u32, constraint: u64) -> Result<(), Error> {
+    let main = matches!(profile_idc, 1 | 2) || compat & 0x6000_0000 != 0;
+    let rext = profile_idc == 4 || compat & 0x0800_0000 != 0;
+    // 1,1,1,1,1,0,1,0 (Main Intra) or 1,1,0,1,1,0,1,0 (Main 10 Intra) in bits 43..36.
+    let row = constraint & 0x0FF0_0000_0000;
+    if main || (rext && matches!(row, 0x0FA0_0000_0000 | 0x0DA0_0000_0000)) {
         Ok(())
     } else {
         Err(CHROMA)
@@ -1377,40 +1395,50 @@ mod tests {
     #[test]
     fn profile_annex_a3() {
         let (f1, f2) = (1u32 << 30, 1u32 << 29);
-        assert_eq!(check_profile(4, f1), Ok(()));
-        assert_eq!(check_profile(4, f2), Ok(()));
-        assert_eq!(check_profile(4, 0), Err(CHROMA));
-        assert_eq!(check_profile(1, 0), Ok(()));
-        assert_eq!(check_profile(2, 0), Ok(()));
-        assert_eq!(check_profile(3, 0), Err(CHROMA));
-        // Other flags (flag[0], flag[3], flag[4]) do not count.
+        assert_eq!(check_profile(4, f1, 0), Ok(()));
+        assert_eq!(check_profile(4, f2, 0), Ok(()));
+        assert_eq!(check_profile(4, 0, 0), Err(CHROMA));
+        assert_eq!(check_profile(1, 0, 0), Ok(()));
+        assert_eq!(check_profile(2, 0, 0), Ok(()));
+        assert_eq!(check_profile(3, 0, 0), Err(CHROMA));
+        // flag[0] and flag[3] do not count, nor flag[4] without an intra row.
         assert_eq!(
-            check_profile(4, (1 << 31) | (1 << 28) | (1 << 27)),
+            check_profile(4, (1 << 31) | (1 << 28) | (1 << 27), 0),
             Err(CHROMA)
         );
+        // x265 keyint=1: Main Intra, idc 4, flag[4], lower_bit_rate set.
+        let f4 = 0x0800_0000;
+        assert_eq!(check_profile(4, f4, 0x9FA8_0000_0000), Ok(()));
+        // max_8bit clear: Main 10 Intra.
+        assert_eq!(check_profile(4, f4, 0x9DA8_0000_0000), Ok(()));
+        // lower_bit_rate clear.
+        assert_eq!(check_profile(4, f4, 0x9FA0_0000_0000), Ok(()));
+        // flag[4] alone with idc 0 counts too.
+        assert_eq!(check_profile(0, f4, 0x9FA8_0000_0000), Ok(()));
+        // Main 12 Intra.
+        assert_eq!(check_profile(4, f4, 0x99A8_0000_0000), Err(CHROMA));
+        // Intra clear: a 4:2:0 RExt row that is not intra.
+        assert_eq!(check_profile(4, f4, 0x9F88_0000_0000), Err(CHROMA));
     }
 
     #[test]
     fn hvcc_profile_against_sps() {
-        // hvcC bytes 0..6: version, space 2, tier, idc 1, flags 1 and 2.
-        let hvcc = [1, 0xa1, 0x60, 0, 0, 0, 0xff];
-        let flags = 0x6000_0000;
-        assert_eq!(check_hvcc_profile(&hvcc, 2, true, 1, flags), Ok(()));
-        assert_eq!(check_hvcc_profile(&hvcc, 0, true, 1, flags), Err(ENTRY));
-        assert_eq!(check_hvcc_profile(&hvcc, 2, false, 1, flags), Err(ENTRY));
-        assert_eq!(check_hvcc_profile(&hvcc, 2, true, 4, flags), Err(ENTRY));
-        assert_eq!(
-            check_hvcc_profile(&hvcc, 2, true, 1, 0x4000_0000),
-            Err(ENTRY)
-        );
-        assert_eq!(
-            check_hvcc_profile(&hvcc, 2, true, 1, 0x6000_0001),
-            Err(ENTRY)
-        );
-        assert_eq!(
-            check_hvcc_profile(&hvcc[..5], 2, true, 1, flags),
-            Err(ENTRY)
-        );
+        // hvcC bytes 0..13: version; space 2, tier, idc 4; flag[4]; constraints 0x9FA8_0000_0000;
+        // level 93.
+        let hvcc = [1, 0xa4, 0x08, 0, 0, 0, 0x9f, 0xa8, 0, 0, 0, 0, 93, 0xff];
+        let (f, c) = (0x0800_0000, 0x9FA8_0000_0000);
+        let ok = |h: &[u8]| check_hvcc_profile(h, 2, true, 4, f, c, 93);
+        assert_eq!(ok(&hvcc), Ok(()));
+        for at in [1, 2, 5, 7, 11, 12] {
+            let mut h = hvcc;
+            h[at] ^= 0x02;
+            assert_eq!(ok(&h), Err(ENTRY), "{at}");
+        }
+        assert_eq!(ok(&hvcc[..12]), Err(ENTRY));
+        assert_eq!(check_hvcc_profile(&hvcc, 0, true, 4, f, c, 93), Err(ENTRY));
+        assert_eq!(check_hvcc_profile(&hvcc, 2, false, 4, f, c, 93), Err(ENTRY));
+        assert_eq!(check_hvcc_profile(&hvcc, 2, true, 1, f, c, 93), Err(ENTRY));
+        assert_eq!(check_hvcc_profile(&hvcc, 2, true, 4, f, c, 90), Err(ENTRY));
     }
 
     #[test]

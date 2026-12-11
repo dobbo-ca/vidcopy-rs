@@ -449,12 +449,18 @@ fn source_entry_disagrees() {
             "{at}"
         );
     }
-    // hvcC payload byte 1 (space, tier, idc) and byte 2 (flags 0 to 7) against the SPS: x265
-    // Main, idc 1, flag[3] clear. Setting flag[3], or idc 4, is SampleEntryBox.
+    // hvcC payload (after the 8-byte header) bytes 1..13 against the SPS: x265 keyint=1 Main
+    // Intra, idc 4, flag[4] only, constraints from 0x9FA8. Setting flag[3], idc 4 to 1, or
+    // clearing the intra constraint bit (37) in the hvcC only, is SampleEntryBox.
     let (hvcc, _) = entry_child(&src, b"hvcC");
-    assert_eq!(src[hvcc + 9], 1);
-    assert_eq!(src[hvcc + 10] & 0x10, 0);
-    for (at, byte) in [(10, src[hvcc + 10] | 0x10), (9, 4)] {
+    assert_eq!(src[hvcc + 9], 0x04);
+    assert_eq!(src[hvcc + 10], 0x08);
+    assert_eq!(&src[hvcc + 14..hvcc + 16], [0x9F, 0xA8]);
+    for (at, byte) in [
+        (10, src[hvcc + 10] | 0x10),
+        (9, 1),
+        (15, src[hvcc + 15] & !0x20),
+    ] {
         let mut f = src.clone();
         f[hvcc + at] = byte;
         let r = copy(&f, &cap360());
