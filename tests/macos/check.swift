@@ -1,8 +1,11 @@
 // The macOS check of the QuickTime AAC copies (CI only, `.github/workflows/ci.yml`, job `macos`).
-// For each copy, AVFoundation must see one audio track with the expected channels at 48 kHz and
-// decode the same PCM as from its source: the same samples, at the same times, to the same end,
-// and at the same distance from the first video sample. m4a_full is the control (an ISO source).
-// The raw files (a QuickTime entry kept under an ISO brand) are reported only.
+// For each copy, AVFoundation must see one audio track with the expected channels at 48 kHz, decode
+// the right tone on every speaker (the fixtures put one tone on each channel), and decode the same
+// PCM as from its source from the first frame of sound: the same samples, at the same time, to the
+// same end, and at the same distance from the first video sample. If the source decodes in another
+// channel order, the check names the order and needs the right tones in the copy. m4a_full is the
+// control (an ISO source). The raw files (a QuickTime entry kept under an ISO brand) are reported
+// only.
 //
 // Usage: check DIR, where DIR holds the sources and the copies (`<stem>.av1.mp4`).
 
@@ -102,62 +105,107 @@ func read(_ url: URL) async throws -> Audio {
         pcm: pcm)
 }
 
-func channel(_ a: Audio, _ c: Int) -> [UInt32] {
-    stride(from: c, to: a.pcm.count, by: a.channels).map { a.pcm[$0].bitPattern }
+func channel(_ a: Audio, _ c: Int) -> [Float] {
+    stride(from: c, to: a.pcm.count, by: a.channels).map { a.pcm[$0] }
 }
 
-/// The copy `c` against its source `s`.
-func same(_ s: Audio, _ c: Audio) throws {
+/// The tones of the fixtures (`make.sh`): one per channel.
+let tones: [Double] = [60, 440, 660, 880, 1100, 1320]
+
+/// The tone with the most power in channel `c` (Goertzel at each tone).
+func tone(_ a: Audio, _ c: Int) -> Int {
+    let x = channel(a, c)
+    var best = (power: -1.0, f: 0.0)
+    for f in tones {
+        let k = 2 * cos(2 * Double.pi * f / 48000)
+        var (s1, s2) = (0.0, 0.0)
+        for v in x {
+            (s1, s2) = (Double(v) + k * s1 - s2, s1)
+        }
+        let p = s1 * s1 + s2 * s2 - k * s1 * s2
+        if p > best.power { best = (p, f) }
+    }
+    return Int(best.f)
+}
+
+/// The tone on each channel, in the order the reader asked for: stereo L R, or `MPEG_5_1_D`
+/// (C L R Ls Rs LFE). ffmpeg's input order is FL FR FC LFE BL BR at 440 660 880 60 1100 1320.
+func expected(_ channels: Int) -> [Int] {
+    channels == 6 ? [880, 440, 660, 1100, 1320, 60] : [440, 660]
+}
+
+/// `a` from its first frame that is not all zero: a reader can fill an empty edit with silence.
+func sound(_ a: Audio) -> Audio {
+    let first = stride(from: 0, to: a.pcm.count, by: a.channels).first { i in
+        a.pcm[i..<i + a.channels].contains { $0.bitPattern != 0 }
+    } ?? a.pcm.count
+    var b = a
+    b.start += Int64(first / a.channels)
+    b.pcm.removeFirst(first)
+    return b
+}
+
+func describe(_ a: Audio) -> String {
+    let s = sound(a)
+    let tonesOf = (0..<a.channels).map { tone(a, $0) }
+    return "start \(a.start), \(a.pcm.count / a.channels) frames, sound from \(s.start), tones \(tonesOf)"
+}
+
+/// The copy `c` against its source `s`, from the first frame of sound. The PCM must be equal, or
+/// equal up to the order of the channels when the copy carries the right tone on every speaker;
+/// the return names such an order.
+func same(_ s0: Audio, _ c0: Audio) throws -> String {
+    let (s, c) = (sound(s0), sound(c0))
     guard s.channels == c.channels else { throw Fail("channels \(s.channels) \(c.channels)") }
-    guard s.start == c.start else { throw Fail("start \(s.start) \(c.start)") }
+    guard s.start == c.start else { throw Fail("sound starts \(s.start) \(c.start)") }
     if let sv = s.video, let cv = c.video, s.start - sv != c.start - cv {
         throw Fail("audio minus video \(s.start - sv) \(c.start - cv)")
     }
     guard s.pcm.count == c.pcm.count else {
         throw Fail("end \(s.pcm.count / s.channels) \(c.pcm.count / c.channels) frames")
     }
-    if s.pcm.elementsEqual(c.pcm, by: { $0.bitPattern == $1.bitPattern }) { return }
-    let src = (0..<s.channels).map { channel(s, $0) }
-    let order = (0..<c.channels).map { k in src.firstIndex(of: channel(c, k)) }
-    if order.allSatisfy({ $0 != nil }) && Set(order).count == c.channels {
-        throw Fail("channel order only: copy channel k is source channel \(order.map { $0! })")
+    if s.pcm.elementsEqual(c.pcm, by: { $0.bitPattern == $1.bitPattern }) { return "" }
+    let bits = { (a: Audio, k: Int) in channel(a, k).map(\.bitPattern) }
+    let src = (0..<s.channels).map { bits(s, $0) }
+    let order = (0..<c.channels).map { k in src.firstIndex(of: bits(c, k)) }
+    guard order.allSatisfy({ $0 != nil }) && Set(order).count == c.channels else {
+        throw Fail("pcm differs")
     }
-    throw Fail("pcm differs")
+    let got = (0..<c.channels).map { tone(c, $0) }
+    guard got == expected(c.channels) else {
+        throw Fail("channel order: copy tones \(got), source channels \(order.map { $0! })")
+    }
+    return ", the source in another channel order: copy channel k is source channel \(order.map { $0! })"
 }
 
 @main
 struct Check {
     static func main() async {
         let dir = URL(fileURLWithPath: CommandLine.arguments[1])
-        // Name, the references in order (the first that decodes and matches), the copy, channels.
-        let pairs: [(String, [String], String, Int)] = [
-            ("m4a_full (control)", ["m4a_full.mp4"], "m4a_full.av1.mp4", 2),
-            ("aac_v1", ["aac_v1.mov"], "aac_v1.av1.mp4", 2),
-            ("aac_late", ["aac_late.mov"], "aac_late.av1.mp4", 2),
-            ("aac6_v1", ["aac6_v1.mov", "aac6_v2.mov"], "aac6_v1.av1.mp4", 6),
-            ("aac6_v2", ["aac6_v2.mov", "aac6_v1.mov"], "aac6_v2.av1.mp4", 6),
+        // Name, source, copy, channels. The control's tones are not the fixtures' tones.
+        let pairs: [(String, String, String, Int)] = [
+            ("m4a_full (control)", "m4a_full.mp4", "m4a_full.av1.mp4", 2),
+            ("aac_v1", "aac_v1.mov", "aac_v1.av1.mp4", 2),
+            ("aac_late", "aac_late.mov", "aac_late.av1.mp4", 2),
+            ("aac6_v1", "aac6_v1.mov", "aac6_v1.av1.mp4", 6),
+            ("aac6_v2", "aac6_v2.mov", "aac6_v2.av1.mp4", 6),
         ]
         var failed = false
-        for (name, refs, copy, channels) in pairs {
+        for (name, source, copy, channels) in pairs {
             do {
+                let s = try await read(dir.appendingPathComponent(source))
                 let c = try await read(dir.appendingPathComponent(copy))
+                print("  \(source): \(describe(s))")
+                print("  \(copy): \(describe(c))")
                 guard c.channels == channels, c.rate == 48000 else {
                     throw Fail("copy: \(c.channels) channels at \(c.rate) Hz")
                 }
-                var why: [String] = []
-                var ok = false
-                for r in refs where !ok {
-                    do {
-                        let s = try await read(dir.appendingPathComponent(r))
-                        try same(s, c)
-                        ok = true
-                        print("ok \(name): \(c.pcm.count / channels) frames from \(c.start), against \(r)")
-                    } catch {
-                        why.append("\(r): \(error)")
-                    }
+                let got = (0..<channels).map { tone(c, $0) }
+                if source.hasPrefix("aac"), got != expected(channels) {
+                    throw Fail("copy tones \(got), expected \(expected(channels))")
                 }
-                if !why.isEmpty { print("  \(name): \(why.joined(separator: "; "))") }
-                if !ok { throw Fail("no reference matches") }
+                let note = try same(s, c)
+                print("ok \(name)\(note)")
             } catch {
                 print("FAIL \(name): \(error)")
                 failed = true
@@ -166,7 +214,7 @@ struct Check {
         for raw in ["raw_v1.mp4", "raw6_v1.mp4", "raw6_v2.mp4"] {
             do {
                 let a = try await read(dir.appendingPathComponent(raw))
-                print("report \(raw): \(a.channels) channels at \(a.rate) Hz, \(a.pcm.count / a.channels) frames from \(a.start)")
+                print("report \(raw): \(a.channels) channels at \(a.rate) Hz, \(describe(a))")
             } catch {
                 print("report \(raw): \(error)")
             }

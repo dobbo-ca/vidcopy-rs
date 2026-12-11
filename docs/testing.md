@@ -6,7 +6,8 @@ built from `.github/ci/Dockerfile`. `test`: `cargo fmt --check`, `cargo clippy -
 (Fixtures, below) and the SSIMULACRA2 of the m4a copy (Quality, below). Non-test code also
 denies `unwrap`, `expect`, `panic`, unchecked indexing and unchecked arithmetic (`src/lib.rs`).
 The git dependencies are fetched in their own image layer (`cargo fetch --locked`); every check
-after it runs offline. A third job, `macos`, checks the QuickTime AAC copies with AVFoundation (macOS, below).
+after it runs offline. A third job, `macos`, checks the QuickTime AAC copies with AVFoundation
+(macOS, below).
 
 ## Fixtures
 
@@ -93,14 +94,15 @@ The `macos` job (GitHub-hosted `macos-26`, after `pipeline`) reads the QuickTime
 AVFoundation (`tests/macos/check.swift`, built with `swiftc`). The `pipeline` job uploads the AAC
 sources and every kept copy (`VIDCOPY_OUT`) as the artifact `macos-files`. For `m4a_full` (the
 control, an ISO source), `aac_v1`, `aac_late`, `aac6_v1` and `aac6_v2`, the copy must have one
-audio track with the source's channels at 48 kHz, and `AVAssetReader` must decode it to the same
-32-bit float PCM as its source (stereo or `MPEG_5_1_D`, each buffer placed by its output time):
-the same samples from the same start to the same end, and the same distance from the first
-video sample. If a 6-channel source does not decode or match, the other 6-channel source (the
-version 1 and version 2 entries hold the same samples) is the reference. A difference in channel
-order only is named as such. `sw_vers`, `afinfo` of the sources and copies, and how AVFoundation
-reads the raw files (`raw_v1.mp4`, `raw6_v1.mp4`, `raw6_v2.mp4`: a QuickTime entry kept under an
-ISO brand) are information only.
+audio track with the source's channels at 48 kHz, and `AVAssetReader` decodes source and copy to
+32-bit float PCM (stereo or `MPEG_5_1_D`, each buffer placed by its output time). From the first
+frame that is not silent (a reader can fill an empty edit with silence), the PCM must be the same
+at the same time to the same end, at the same distance from the first video sample. In the AAC
+fixtures every channel has its own tone, so the copy must also carry the right tone on every
+speaker (Goertzel). If the source decodes in another channel order, the check names the order.
+`sw_vers`, `afinfo` of the AAC sources, the copies and the raw files, and how AVFoundation reads
+the raw files (`raw_v1.mp4`, `raw6_v1.mp4`, `raw6_v2.mp4`: a QuickTime entry kept under an ISO
+brand) are information only.
 
 ## Quality
 
