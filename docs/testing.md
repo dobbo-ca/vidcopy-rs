@@ -11,10 +11,13 @@ after it runs offline.
 ## Fixtures
 
 The pipeline tests read synthetic HEVC sources made in CI only, inside Docker, by one script,
-`tests/fixtures/make.sh`: ffmpeg's `testsrc2` encoded with libx265, from Debian 12 packages at a
-pinned snapshot (`ffmpeg` 7:5.1.3-1, `libx265-199` 3.5-2+b1; the `fixture-tools` stage). x265
-runs with no thread pool and one frame thread, and the MOV muxer is bit-exact, so the bytes are
-reproducible. Nothing is downloaded.
+`tests/fixtures/make.sh`: ffmpeg's `testsrc2` (and `sine` for audio) encoded with libx265 and
+ffmpeg's AAC encoder, from Debian 12 packages at a pinned snapshot (`ffmpeg` 7:5.1.3-1,
+`libx265-199` 3.5-2+b1; the `fixture-tools` stage). x265 runs with no thread pool and one frame
+thread, the muxers are bit-exact, and the AAC fixtures run with `-cpuflags 0` (ffmpeg's C code
+on every CPU, since the AAC encoder is floating point), so the bytes are reproducible. The one
+CPU dependence left is glibc libm's FMA or non-FMA `powf`/`exp2f`/`log2f`, picked at run time:
+every GitHub-hosted x86-64 runner has FMA, so CI runs one variant. Nothing is downloaded.
 
 | File | What | Expected |
 |---|---|---|
@@ -24,7 +27,11 @@ reproducible. Nothing is downloaded.
 | `pq.mov` | PQ transfer (16) | `Colour` |
 | `unspec.mov` | unspecified colour codes | `Colour` |
 | `two_video.mov` | two video tracks | `VideoTrackCount` |
-| `audio.mov` | video and PCM audio | `TrackType` (until audio is copied) |
+| `audio.mov` | video and PCM audio (`sowt`, not `mp4a`) | `AudioCodec` |
+| `m4_full.mp4` | `m4.mov` at 4 s as MP4 with AAC stereo at 48 kHz and ffmpeg's default `udta`/`meta`, `moov` at the end | 120 frames as `m4.mov`; audio, `mp4a` entry and raw boxes byte for byte; two fragments, audio interleaved at the cut |
+| `m4a_full.mp4` | the same at 2 s, all intra | 60 frames; the same, one fragment |
+| `m4_8s.mov` | `m4.mov` at 8 s (480 frames) | peak heap within 10% of `m4.mov`'s; 4 fragments |
+| `tapt.mov` | 640x360 at 30, 3 frames, 4:3 pixels, so ffmpeg's MOV muxer writes a `tapt` | at a cap of 180, the `tapt` scaled to 320x180 |
 
 The script prints the SHA-256 of every file and checks them against `tests/fixtures/SHA256SUMS`.
 A mismatch fails the job. A file with no entry fails it too, with the computed sums printed: when
@@ -32,13 +39,26 @@ the recipe or the pinned packages change on purpose, copy those lines into `SHA2
 
 The `pipeline` stage builds with the `fixtures` feature (the `[[test]]` needs it, so a plain
 `cargo test` skips it) and runs `tests/pipeline.rs` in release with `VIDCOPY_FIXTURES` set. The
-checks stay structural (vidgate-rs is the real gate): the copy parses back with isobmff as one
-fragmented `av01` track; its sample count is the kept count of `rate::plan` over the source;
-`dts[i] - dts[0]` equals the kept `pts[i] - pts[0]`, `cto` 0, every sample sync; `seq_level_idx`
-1; every sample starts with the same sequence header and decodes with av1 to one 640x360 key
-frame; the user data unregistered SEI is present as private metadata (type 6); the HDR copy has
-the MDCV and CLL bytes on every frame. The negative fixtures give their codes, and a
-`max_alloc` below 672 MiB is `LimitExceeded` with nothing written. For `m4.mov` and `m4a.mov`
+tests run one at a time (a counting global allocator measures the peak heap). The checks stay
+structural (vidgate-rs is the real gate): the copy parses back with isobmff, fragmented, with as
+many tracks as the source and one `av01` track; its sample count is the kept count of
+`rate::plan` over the source; `dts[i] - dts[0]` equals the kept `pts[i] - pts[0]`, `cto` 0,
+every sample sync; `seq_level_idx` 1; every sample starts with the same sequence header and
+decodes with av1 to one 640x360 key frame; the user data unregistered SEI is present as private
+metadata (type 6); the HDR copy has the MDCV and CLL bytes on every frame. For `m4_full.mp4` and
+`m4a_full.mp4`: the audio samples (bytes and durations) and the `mp4a` entry equal the source's;
+the audio edit list is the offset edit only (the source's last edit with `segment_duration` 0);
+the `udta`, `uuid` and `meta` boxes of every level equal the source's (ffmpeg's `moov` `udta`
+must be there); after `sidx` the file is `moof`/`mdat` pairs, one `sidx` reference each (its
+size the pair's, `starts_with_SAP` 1, `SAP_type` 1); an audio sample in a fragment decodes
+before the source `pts` of the next fragment's first video sample and not before that of its
+own fragment's (the first fragment's lower bound and the last's upper bound left open). The
+`tapt.mov` copy's `clef`, `prof` and
+`enof` are the source's scaled half up to 320x180. Cancel set when the copy seeks to the third
+video sample of `m4_full.mp4` is `Cancelled`. The peak heap of the `m4.mov` and `m4_8s.mov`
+copies (body to a buffer reserved up front) is within 10%, and the 8 s copy has 4 fragments.
+The negative fixtures give their codes, and a `max_alloc` below 672 MiB is `LimitExceeded`
+with nothing written. For `m4.mov` and `m4a.mov` (and the `_full` pair)
 every frame's `base_q_idx` (read from the frame header, which av1 does not expose) must be one
 of the five ladder steps at `q` 85 (av1's map `255 - 210 * q / 85`: 45, 83, 120, 157, 194), and
 the test prints `m4a steps: q85=N q70=N q55=N q40=N q25=N lowered=N` (and the same for `m4`).
@@ -95,7 +115,8 @@ information only: no score fails the job, only a measurement that cannot run.
 | `budget_edge`, `thread_split` | `src/pipeline.rs` | the shares sum to 672 MiB, one byte less is `LimitExceeded`; the decode and encode thread split from 0 to 64 threads |
 | `colour_sets` | `src/pipeline.rs` | the allowed primaries, transfer and matrix codes; one outside each set is `Colour` |
 | `tkhd_and_clap_scaling` | `src/pipeline.rs` | 16.16 sizes scaled half up; `clap` scaled exactly and reduced; overflow is `ApertureBox` |
-| `fragment_cuts` | `src/pipeline.rs` | cuts every 2 s counted from the first kept `pts`, a negative one included |
+| `fragment_cuts` | `src/pipeline.rs` | cuts every 2 s counted from the first kept `pts`, a negative one included; an audio decode time before a video `pts` across timescales, equal is not before |
+| `meta_iloc_file_offsets` | `src/pipeline.rs` | a top-level `meta` whose `iloc` (version 1) has an extent of construction method 0 is `Container`; method 1, and a top-level `udta`, pass the raw-box rules (the 40-sample test file appended with the box) |
 | `frame_budget` | `src/pipeline.rs` | 4K 10-bit to 1080p fits the frame share; a sample alone over it is `LimitExceeded` |
 | `shared_interleave` | `src/pipeline.rs` | two walks and sample reads on one shared reader match separate readers (a 40-sample fragmented file from the isobmff writer) |
 | `timeline_matches_plan` | `src/pipeline.rs` | the walk C keep or drop timeline equals `rate::plan` |

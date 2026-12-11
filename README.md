@@ -8,9 +8,12 @@ pipeline reads the source with isobmff-rs, decodes with hevc-rs, scales with yuv
 encodes with av1-rs. A separately written verifier, vidgate-rs, will check every copy against its
 source.
 
-Status: first release in progress. This version copies the video of a single-track HEVC source
-to AV1 (`encode_av1`); audio and raw metadata boxes are refused until the copy carries them.
-The pipeline crates are git dependencies pinned by rev:
+Status: first release in progress. `encode_av1` copies an HEVC source with one video track to
+AV1, with its AAC (`mp4a`) audio tracks copied sample for sample, its raw metadata boxes
+(`udta`, `meta`, `uuid`) byte for byte and its `tapt` scaled. Other tracks and codecs, raw boxes isobmff cannot place, other top-level, `moov` or audio-track boxes, `tref` and `iloc` file
+offsets fail closed with an `Unsupported` code (docs/pipeline.md, Probe); the boxes inside the
+video track that the re-encode rebuilds are not carried over. The pipeline crates are git dependencies pinned by
+rev:
 
 | Module | What |
 |---|---|
@@ -27,3 +30,13 @@ The rules are specified in [docs/rate.md](docs/rate.md), [docs/cap.md](docs/cap.
 
 All rate and timing arithmetic is exact integer arithmetic in `i128`; there are no floats. No
 call panics: every failure is an `Error` with a code and no file data.
+
+Budgets: one copy needs `Limits::max_alloc` of at least 672 MiB, split as demux 64, HEVC decode
+256, scale 32, frame buffers 128, AV1 encode 160 and mux 32 MiB; a smaller value is
+`LimitExceeded` before anything is read. The peak does not grow with the length of the source
+(the pipeline tests compare a 2 s and an 8 s copy). A quarter of `max_threads` (at least 1)
+decode and scale, up to 8 of the rest encode.
+
+Licence: this crate is MIT. It depends on isobmff-rs, hevc-rs and av1-rs (Apache-2.0),
+yuvscale-rs (MIT) and rayon (MIT or Apache-2.0); the crate is not published (`publish = false`),
+and a binary that ships it carries those licences' notices.

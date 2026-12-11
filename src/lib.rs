@@ -1,8 +1,8 @@
 //! Viewer copies of phone videos. This version has the rules that need only timestamps and sizes,
-//! and the video-only AV1 pipeline (`docs/pipeline.md`):
+//! and the AV1 pipeline (`docs/pipeline.md`):
 //!
 //! - [`encode_av1`]: the AV1 copy of an HEVC video (demux, decode, keep or drop, scale, encode,
-//!   mux).
+//!   mux; the AAC audio and raw metadata boxes copied).
 //! - [`rate`]: the frame-rate class, the target rate and the kept frames (`docs/rate.md`).
 //! - [`timing`]: the end of the source, where the copy's last frame ends.
 //! - [`scale`]: the copy's luma size and its chroma siting.

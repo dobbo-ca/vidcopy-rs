@@ -2,12 +2,74 @@
 //! parses back, holds the kept frames at their source times, at the expected size and level,
 //! with one sequence header and the metadata OBUs. vidgate is the real gate; these checks stay
 //! small. Needs `VIDCOPY_FIXTURES` (the directory `make.sh` wrote) and fails without it.
+//!
+//! A counting global allocator measures the peak heap of a copy, so the tests run one at a time
+//! (`serial`): another test's allocations would count too.
 
-use std::io::Cursor;
+use std::alloc::{GlobalAlloc, Layout, System};
+use std::io::{self, Cursor, Read, Seek, SeekFrom};
 use std::path::PathBuf;
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Mutex, MutexGuard};
 
 use vidcopy::{Error, Limits, Params, Unsupported, encode_av1, rate};
+
+/// The heap in use and its peak, in bytes.
+static CURRENT: AtomicUsize = AtomicUsize::new(0);
+static PEAK: AtomicUsize = AtomicUsize::new(0);
+
+struct Counting;
+
+fn grew(n: usize) {
+    let now = CURRENT.fetch_add(n, Ordering::Relaxed) + n;
+    PEAK.fetch_max(now, Ordering::Relaxed);
+}
+
+// SAFETY: every call goes to `System` unchanged; the counters only observe it.
+unsafe impl GlobalAlloc for Counting {
+    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+        let p = unsafe { System.alloc(layout) };
+        if !p.is_null() {
+            grew(layout.size());
+        }
+        p
+    }
+
+    unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
+        let p = unsafe { System.alloc_zeroed(layout) };
+        if !p.is_null() {
+            grew(layout.size());
+        }
+        p
+    }
+
+    unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+        unsafe { System.dealloc(ptr, layout) };
+        CURRENT.fetch_sub(layout.size(), Ordering::Relaxed);
+    }
+
+    unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
+        let p = unsafe { System.realloc(ptr, layout, new_size) };
+        if !p.is_null() {
+            if new_size >= layout.size() {
+                grew(new_size - layout.size());
+            } else {
+                CURRENT.fetch_sub(layout.size() - new_size, Ordering::Relaxed);
+            }
+        }
+        p
+    }
+}
+
+#[global_allocator]
+static ALLOC: Counting = Counting;
+
+static SERIAL: Mutex<()> = Mutex::new(());
+
+/// One test at a time (a failed test does not stop the others).
+fn serial() -> MutexGuard<'static, ()> {
+    SERIAL.lock().unwrap_or_else(|e| e.into_inner())
+}
 
 fn fixture(name: &str) -> Vec<u8> {
     let dir = std::env::var_os("VIDCOPY_FIXTURES").expect(
@@ -148,8 +210,9 @@ fn check(name: &str, size: (u32, u32), level: u8) -> Checked {
     let lim = isobmff::Limits::default();
     let movie = isobmff::parse_movie(&file, &lim, &cancel).unwrap();
     assert!(movie.fragmented);
-    assert_eq!(movie.tracks.len(), 1);
-    let t = &movie.tracks[0];
+    let source = isobmff::parse_movie(&src, &lim, &cancel).unwrap();
+    assert_eq!(movie.tracks.len(), source.tracks.len(), "tracks");
+    let t = movie.video_track().unwrap();
     let entry = &t.entries[0];
     assert_eq!(&entry.kind.0, b"av01");
     assert_eq!(entry.size, Some((size.0 as u16, size.1 as u16)));
@@ -205,6 +268,7 @@ fn has_udu(f: &av1::Frame) -> bool {
 
 #[test]
 fn m4_inter_with_b_frames() {
+    let _g = serial();
     // 1280x720 at 60 to 640x360 at 30: AV1 level 2.1.
     let (frames, q_idx, _) = check("m4.mov", (640, 360), 1);
     assert_eq!(frames.len(), 60);
@@ -217,6 +281,7 @@ fn m4_inter_with_b_frames() {
 
 #[test]
 fn m4a_all_intra() {
+    let _g = serial();
     let (frames, q_idx, file) = check("m4a.mov", (640, 360), 1);
     assert_eq!(frames.len(), 60);
     assert!(has_udu(&frames[0]));
@@ -231,6 +296,7 @@ fn m4a_all_intra() {
 
 #[test]
 fn hdr_hlg_metadata_on_every_frame() {
+    let _g = serial();
     // 640x360 at 30 at cap 360: identity size, 10 bits, every frame kept.
     let (frames, ..) = check("hdr.mov", (640, 360), 1);
     assert_eq!(frames.len(), 30);
@@ -252,11 +318,12 @@ fn hdr_hlg_metadata_on_every_frame() {
 
 #[test]
 fn refused() {
+    let _g = serial();
     let cases = [
         ("pq.mov", Unsupported::Colour),
         ("unspec.mov", Unsupported::Colour),
         ("two_video.mov", Unsupported::VideoTrackCount),
-        ("audio.mov", Unsupported::TrackType),
+        ("audio.mov", Unsupported::AudioCodec),
     ];
     for (name, code) in cases {
         let r = copy(&fixture(name), &cap360());
@@ -266,6 +333,7 @@ fn refused() {
 
 #[test]
 fn small_budget_is_limit_exceeded() {
+    let _g = serial();
     let src = fixture("m4a.mov");
     let mut body = Vec::new();
     let limits = Limits {
@@ -281,4 +349,277 @@ fn small_budget_is_limit_exceeded() {
     );
     assert_eq!(r, Err(Error::LimitExceeded));
     assert!(body.is_empty());
+}
+
+/// The whole bytes of `e` in `file`.
+fn bytes(file: &[u8], e: isobmff::Extent) -> &[u8] {
+    &file[e.offset as usize..][..e.length as usize]
+}
+
+/// The boxes of one level that the copy carries (`udta`, `uuid`, and `meta` outside a `udta`),
+/// whole, in file order.
+fn raw_level(file: &[u8], level: &isobmff::RawBoxes) -> Vec<Vec<u8>> {
+    let mut at: Vec<isobmff::Extent> = level
+        .udta
+        .iter()
+        .chain(&level.uuid)
+        .copied()
+        .chain(level.meta.iter().filter(|m| !m.in_udta).map(|m| m.whole))
+        .collect();
+    at.sort_by_key(|e| e.offset);
+    at.iter().map(|&e| bytes(file, e).to_vec()).collect()
+}
+
+/// The fragments of a copy: after `sidx` the file is `moof`/`mdat` pairs, and `sidx` has one
+/// reference per pair, covering it exactly and starting with a SAP of type 1. The count.
+fn fragments(file: &[u8]) -> usize {
+    let mut boxes: Vec<(&[u8], usize)> = Vec::new();
+    let mut at = 0;
+    while at < file.len() {
+        let size = u32::from_be_bytes(file[at..at + 4].try_into().unwrap()) as usize;
+        assert!(size >= 8, "box size");
+        boxes.push((&file[at + 4..at + 8], size));
+        at += size;
+    }
+    let i = boxes.iter().position(|b| b.0 == b"sidx").expect("sidx");
+    let sidx = &file[boxes[..i].iter().map(|b| b.1).sum::<usize>()..][..boxes[i].1];
+    // Box header, version and flags, reference_ID, timescale, earliest_presentation_time and
+    // first_offset (32 or 64 bits each), reserved.
+    let n_at = 8 + 4 + 4 + 4 + if sidx[8] == 0 { 8 } else { 16 } + 2;
+    let count = usize::from(u16::from_be_bytes([sidx[n_at], sidx[n_at + 1]]));
+    let (pairs, rest) = boxes[i + 1..].as_chunks::<2>();
+    assert!(rest.is_empty(), "moof without mdat");
+    assert_eq!(count, pairs.len(), "sidx reference count");
+    for (k, [moof, mdat]) in pairs.iter().enumerate() {
+        assert_eq!((moof.0, mdat.0), (&b"moof"[..], &b"mdat"[..]));
+        let r = &sidx[n_at + 2 + 12 * k..][..12];
+        let size = u32::from_be_bytes([r[0], r[1], r[2], r[3]]);
+        assert_eq!(size >> 31, 0, "reference_type");
+        assert_eq!(size as usize, moof.1 + mdat.1, "referenced_size");
+        assert_eq!(r[8] >> 4, 0b1001, "starts_with_SAP 1, SAP_type 1");
+    }
+    count
+}
+
+/// The offsets of the top-level `moof` boxes of a copy.
+fn moofs(file: &[u8]) -> Vec<u64> {
+    let mut out = Vec::new();
+    let mut at = 0;
+    while at < file.len() {
+        let size = u32::from_be_bytes(file[at..at + 4].try_into().unwrap()) as usize;
+        assert!(size >= 8, "box size");
+        if &file[at + 4..at + 8] == b"moof" {
+            out.push(at as u64);
+        }
+        at += size;
+    }
+    out
+}
+
+/// The AAC and raw-box copy of `name`: the video as for the video-only fixtures; the audio
+/// samples, `mp4a` entry and raw boxes byte for byte; the audio edit an offset edit only; the
+/// audio interleaved at each of the `frags` fragment cuts.
+fn audio_and_raw(name: &str, n_frames: usize, frags: usize) {
+    let (frames, q_idx, file) = check(name, (640, 360), 1);
+    assert_eq!(frames.len(), n_frames);
+    assert!(has_udu(&frames[0]));
+    steps(name, &q_idx);
+    let src = fixture(name);
+    let cancel = AtomicBool::new(false);
+    let lim = isobmff::Limits::default();
+    let s = isobmff::parse_movie(&src, &lim, &cancel).unwrap();
+    let c = isobmff::parse_movie(&file, &lim, &cancel).unwrap();
+    assert_eq!(c.tracks.len(), 2);
+    let soun = |m: &isobmff::Movie| m.tracks.iter().position(|t| &t.handler.0 == b"soun");
+    let sa = &s.tracks[soun(&s).unwrap()];
+    let ca = &c.tracks[soun(&c).unwrap()];
+    assert_eq!(ca.id, sa.id);
+    assert_eq!(&ca.entries[0].kind.0, b"mp4a");
+    assert_eq!(
+        bytes(&file, ca.entries[0].range),
+        bytes(&src, sa.entries[0].range),
+        "mp4a entry"
+    );
+    let walk = |t: &isobmff::Track, f: &[u8]| -> Vec<isobmff::Sample> {
+        t.samples(Cursor::new(f), &lim, &cancel)
+            .map(Result::unwrap)
+            .collect()
+    };
+    let (ss, cs) = (walk(sa, &src), walk(ca, &file));
+    assert!(!ss.is_empty());
+    assert_eq!(cs.len(), ss.len(), "audio samples");
+    for (x, y) in cs.iter().zip(&ss) {
+        assert_eq!(bytes(&file, x.range), bytes(&src, y.range), "audio sample");
+        assert_eq!(x.duration, y.duration);
+    }
+    let offset_edit: Vec<isobmff::Edit> = sa
+        .edits
+        .last()
+        .map(|e| isobmff::Edit {
+            segment_duration: 0,
+            ..*e
+        })
+        .into_iter()
+        .collect();
+    assert_eq!(ca.edits, offset_edit, "audio edit");
+    assert!(!s.moov.udta.is_empty(), "ffmpeg's MP4 udta");
+    assert_eq!(raw_level(&file, &c.top), raw_level(&src, &s.top), "top");
+    assert_eq!(raw_level(&file, &c.moov), raw_level(&src, &s.moov), "moov");
+    for t in &s.tracks {
+        let ct = c.track(t.id).unwrap();
+        assert_eq!(raw_level(&file, &ct.raw), raw_level(&src, &t.raw), "trak");
+    }
+    // Every copy sample is a sync sample (`check`), so each fragment starts with one; a
+    // fragment is 2 s from the first kept frame.
+    assert_eq!(fragments(&file), frags);
+    let at = moofs(&file);
+    assert_eq!(at.len(), frags);
+    let frag = |x: &isobmff::Sample| {
+        at.partition_point(|&m| m <= x.range.offset)
+            .checked_sub(1)
+            .expect("sample before the first moof")
+    };
+    // The source pts of each fragment's first video sample (copy sample i is kept frame i).
+    let want = kept(&src, &cap360());
+    let cv = walk(c.video_track().unwrap(), &file);
+    assert_eq!(cv.len(), want.len());
+    let mut first: Vec<Option<i64>> = vec![None; frags];
+    for (x, &p) in cv.iter().zip(&want) {
+        first[frag(x)].get_or_insert(p);
+    }
+    let first: Vec<i64> = first.into_iter().map(|p| p.expect("no video")).collect();
+    // The interleave rule on source times: an audio sample in fragment f decodes before the
+    // first video pts of fragment f + 1, and not before that of fragment f.
+    let vts = i128::from(s.video_track().unwrap().timescale);
+    let ats = i128::from(sa.timescale);
+    let before = |dts: i64, pts: i64| i128::from(dts) * vts < i128::from(pts) * ats;
+    for (x, y) in cs.iter().zip(&ss) {
+        let f = frag(x);
+        if let Some(&p) = first.get(f + 1) {
+            assert!(before(y.dts, p), "audio after the cut, fragment {f}");
+        }
+        if f > 0 {
+            assert!(
+                !before(y.dts, first[f]),
+                "audio before the cut, fragment {f}"
+            );
+        }
+    }
+}
+
+#[test]
+fn m4_full_audio_and_raw_boxes() {
+    let _g = serial();
+    // 240 frames at 60 in 4 s: 120 kept at 30, two fragments.
+    audio_and_raw("m4_full.mp4", 120, 2);
+}
+
+#[test]
+fn m4a_full_audio_and_raw_boxes() {
+    let _g = serial();
+    audio_and_raw("m4a_full.mp4", 60, 1);
+}
+
+#[test]
+fn tapt_scaled_with_the_picture() {
+    let _g = serial();
+    let src = fixture("tapt.mov");
+    // 640x360 at a cap of 180: 320x180, every tapt width and height halved, rounded half up.
+    let params = Params {
+        short_side_cap: Some(180),
+        ..Params::default()
+    };
+    let file = copy(&src, &params).unwrap();
+    let cancel = AtomicBool::new(false);
+    let lim = isobmff::Limits::default();
+    let s = isobmff::parse_movie(&src, &lim, &cancel).unwrap();
+    let c = isobmff::parse_movie(&file, &lim, &cancel).unwrap();
+    let (st, ct) = (s.video_track().unwrap(), c.video_track().unwrap());
+    assert_eq!(ct.entries[0].size, Some((320, 180)));
+    assert_eq!(st.raw.tapt.len(), 1, "ffmpeg wrote no tapt");
+    assert_eq!(ct.raw.tapt.len(), 1, "the copy has no tapt");
+    let (sc, cc) = (&st.raw.tapt[0].children, &ct.raw.tapt[0].children);
+    assert_eq!(sc.len(), 3);
+    assert_eq!(cc.len(), sc.len());
+    for (x, y) in cc.iter().zip(sc) {
+        assert_eq!(x.kind, y.kind);
+        let (v, f, w, h) = y.dims.unwrap();
+        let w = (2 * u64::from(w) * 320 + 640) / 1280;
+        let h = (2 * u64::from(h) * 180 + 360) / 720;
+        assert_eq!(x.dims, Some((v, f, w as u32, h as u32)), "{:?}", y.kind.0);
+    }
+}
+
+/// A reader that sets the cancel flag when the copy seeks to `at` (a video sample's offset).
+struct CancelAt<'a> {
+    inner: Cursor<&'a [u8]>,
+    at: u64,
+    cancel: &'a AtomicBool,
+}
+
+impl Read for CancelAt<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        self.inner.read(buf)
+    }
+}
+
+impl Seek for CancelAt<'_> {
+    fn seek(&mut self, pos: SeekFrom) -> io::Result<u64> {
+        let p = self.inner.seek(pos)?;
+        if p == self.at {
+            self.cancel.store(true, Ordering::Relaxed);
+        }
+        Ok(p)
+    }
+}
+
+#[test]
+fn cancel_after_three_frames() {
+    let _g = serial();
+    let src = fixture("m4_full.mp4");
+    let cancel = AtomicBool::new(false);
+    let lim = isobmff::Limits::default();
+    let movie = isobmff::parse_movie(&src, &lim, &cancel).unwrap();
+    let third = movie
+        .video_track()
+        .unwrap()
+        .samples(Cursor::new(&src), &lim, &cancel)
+        .nth(2)
+        .unwrap()
+        .unwrap()
+        .range
+        .offset;
+    let reader = CancelAt {
+        inner: Cursor::new(src.as_slice()),
+        at: third,
+        cancel: &cancel,
+    };
+    let r = encode_av1(reader, io::sink(), &cap360(), &Limits::default(), &cancel);
+    assert_eq!(r, Err(Error::Cancelled));
+}
+
+/// The peak heap of a copy of `name` above the heap in use before it, and the copy. The body
+/// goes to a buffer reserved up front, so it adds nothing.
+fn peak(name: &str) -> (usize, Vec<u8>) {
+    let src = fixture(name);
+    let (params, limits, cancel) = (cap360(), Limits::default(), AtomicBool::new(false));
+    let mut body = Vec::with_capacity(32 << 20);
+    let cap = body.capacity();
+    let base = CURRENT.load(Ordering::Relaxed);
+    PEAK.store(base, Ordering::Relaxed);
+    let head = encode_av1(Cursor::new(&src), &mut body, &params, &limits, &cancel).unwrap();
+    let peak = PEAK.load(Ordering::Relaxed).saturating_sub(base);
+    assert_eq!(body.capacity(), cap, "the body buffer grew");
+    (peak, [head, body].concat())
+}
+
+#[test]
+fn peak_heap_does_not_grow_with_length() {
+    let _g = serial();
+    let (p2, _) = peak("m4.mov");
+    let (p8, file) = peak("m4_8s.mov");
+    eprintln!("peak heap: 2 s {p2} B, 8 s {p8} B");
+    assert!(p8.abs_diff(p2) * 10 <= p2, "2 s {p2} B, 8 s {p8} B");
+    // 240 kept frames at 30 fps from the first: cuts at 2, 4 and 6 s.
+    assert_eq!(fragments(&file), 4);
 }
