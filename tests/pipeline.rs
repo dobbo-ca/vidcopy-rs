@@ -1101,7 +1101,7 @@ fn raw_quicktime_entries_for_the_report() {
 fn quicktime_aac_entry_refused() {
     let _g = serial();
     // Bytes of the version 1 entry: the vendor (20), the packet size (30), the sample rate's
-    // fraction (34), and the object type byte of the `esds`, whose descriptor then does not read.
+    // fraction (34), and the tag of the `ES_Descriptor` in the `esds`, which then does not read.
     let src = fixture("aac_v1.mov");
     let (entry, e) = sound_entry(&src);
     let at = e.offset as usize;
