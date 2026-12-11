@@ -148,6 +148,11 @@ pub fn encode_av1<R: Read + Seek, W: Write>(
             let e = t.entries.first().ok_or(AUDIO)?;
             let mut b = Vec::new();
             read_into(&cell, e.range, &mut b)?;
+            // A QuickTime entry (version 1 or 2) is read by isobmff but not yet checked here:
+            // its children are not at offset 36.
+            if b.get(16..18) != Some(&[0, 0][..]) {
+                return Err(AUDIO);
+            }
             mp4a_esds(&b).ok_or(AUDIO)?;
             Ok(c)
         })

@@ -110,6 +110,7 @@ impl From<isobmff::Error> for Error {
                 "sample entry" | "sample entries" | "mp4a version" | "wave" => {
                     unsupported(Unsupported::AudioCodec)
                 }
+                _ if what.starts_with("mp4a ") => unsupported(Unsupported::AudioCodec),
                 "sdtp"
                 | "padb"
                 | "stdp"
@@ -226,6 +227,10 @@ mod tests {
                 code(Unsupported::AudioCodec),
             ),
             (E::Unsupported("wave"), code(Unsupported::AudioCodec)),
+            (
+                E::Unsupported("mp4a esds count"),
+                code(Unsupported::AudioCodec),
+            ),
             (E::Unsupported("sdtp"), code(Unsupported::SampleTable)),
             (E::Unsupported("saio"), code(Unsupported::SampleTable)),
             (
