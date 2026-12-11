@@ -82,8 +82,15 @@ RUN mkdir /report \
          || { cat /report/score.txt; exit 1; }; } \
     && rm -rf /work/frames
 
+# The empty-edit proof with ffprobe (tests/proof/ffprobe.sh), over the kept copies.
+FROM fixture-tools AS proof-ffprobe
+COPY --from=pipeline /out /work/
+COPY tests/proof/ffprobe.sh /ffprobe.sh
+RUN mkdir /proof && sh /ffprobe.sh /work > /proof/ffprobe.txt
+
 # The report, and for the macos job the AAC sources and every kept copy (VIDCOPY_OUT).
 FROM scratch AS quality-report
 COPY --from=quality /report /
 COPY --from=pipeline /out /macos/
 COPY --from=fixtures /fixtures/m4a_full.mp4 /fixtures/aac_v1.mov /fixtures/aac6_v1.mov /fixtures/aac_late.mov /macos/
+COPY --from=proof-ffprobe /proof /proof/

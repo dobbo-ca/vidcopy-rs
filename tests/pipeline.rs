@@ -1090,3 +1090,187 @@ fn peak_heap_does_not_grow_with_length() {
     // 240 kept frames at 30 fps from the first: cuts at 2, 4 and 6 s.
     assert_eq!(fragments(&file), 4);
 }
+
+// Proof files for writing a source lead as an empty edit (not the writer's shape yet): the copy as
+// it is today, and the same copy with the lead track's edit list `[E empty, seg from m]` and its
+// media from `tfdt` 0. The CI proof jobs play both in real players.
+
+/// The boxes of `b[from..to]`: start, size and type.
+fn level(b: &[u8], from: usize, to: usize) -> Vec<(usize, usize, [u8; 4])> {
+    let mut out = Vec::new();
+    let mut p = from;
+    while p < to {
+        let size = u32::from_be_bytes(b[p..p + 4].try_into().unwrap()) as usize;
+        assert!(size >= 8 && p + size <= to, "box size");
+        out.push((p, size, b[p + 4..p + 8].try_into().unwrap()));
+        p += size;
+    }
+    out
+}
+
+/// The only box `kind` among `boxes`.
+fn one(boxes: &[(usize, usize, [u8; 4])], kind: &[u8; 4]) -> (usize, usize) {
+    let mut it = boxes.iter().filter(|b| &b.2 == kind);
+    let (at, size, _) = *it.next().expect("box");
+    assert!(it.next().is_none(), "two boxes");
+    (at, size)
+}
+
+/// Where the `elst` of track `id` is (start, size), and its entries (`segment_duration`,
+/// `media_time`).
+fn elst(file: &[u8], id: u32) -> (usize, usize, Vec<(u64, i64)>) {
+    let (moov, size) = one(&level(file, 0, file.len()), b"moov");
+    for (trak, tsize, kind) in level(file, moov + 8, moov + size) {
+        if &kind != b"trak" {
+            continue;
+        }
+        let kids = level(file, trak + 8, trak + tsize);
+        let (tkhd, _) = one(&kids, b"tkhd");
+        let at = tkhd + if file[tkhd + 8] == 1 { 28 } else { 20 };
+        if u32::from_be_bytes(file[at..at + 4].try_into().unwrap()) != id {
+            continue;
+        }
+        let (edts, esize) = one(&kids, b"edts");
+        let (at, size) = one(&level(file, edts + 8, edts + esize), b"elst");
+        let v1 = file[at + 8] == 1;
+        let n = u32::from_be_bytes(file[at + 12..at + 16].try_into().unwrap()) as usize;
+        let mut p = at + 16;
+        let mut entries = Vec::new();
+        for _ in 0..n {
+            let be = |at: usize, n: usize| {
+                file[at..at + n]
+                    .iter()
+                    .fold(0u64, |v, &b| (v << 8) | u64::from(b))
+            };
+            if v1 {
+                entries.push((be(p, 8), be(p + 8, 8) as i64));
+                p += 20;
+            } else {
+                entries.push((be(p, 4), be(p + 4, 4) as u32 as i32 as i64));
+                p += 12;
+            }
+        }
+        return (at, size, entries);
+    }
+    panic!("no track {id}");
+}
+
+/// A version 0 `elst` box of `entries`, rate 1.
+fn elst_box(entries: &[(u64, i64)]) -> Vec<u8> {
+    let mut p = vec![0, 0, 0, 0];
+    p.extend((entries.len() as u32).to_be_bytes());
+    for &(seg, m) in entries {
+        p.extend(u32::try_from(seg).unwrap().to_be_bytes());
+        p.extend(i32::try_from(m).unwrap().to_be_bytes());
+        p.extend([0, 1, 0, 0]);
+    }
+    boxed(b"elst", &p)
+}
+
+/// `copy` with track `id` given the edit list `[e empty, seg from m]` and every `tfdt` of the track
+/// lowered by `lead` (the track's media then starts at 0).
+fn lead_as_empty_edit(copy: &[u8], id: u32, e: u64, lead: u64, seg: u64, m: i64) -> Vec<u8> {
+    let (at, size, _) = elst(copy, id);
+    let ext = isobmff::Extent {
+        offset: at as u64,
+        length: size as u64,
+    };
+    let mut out = replace_entry(copy, ext, &elst_box(&[(e, -1), (seg, m)]));
+    let mut lowered = 0;
+    for (moof, msize, kind) in level(&out, 0, out.len()) {
+        if &kind != b"moof" {
+            continue;
+        }
+        for (traf, tsize, kind) in level(&out, moof + 8, moof + msize) {
+            if &kind != b"traf" {
+                continue;
+            }
+            let kids = level(&out, traf + 8, traf + tsize);
+            let (tfhd, _) = one(&kids, b"tfhd");
+            if u32::from_be_bytes(out[tfhd + 12..tfhd + 16].try_into().unwrap()) != id {
+                continue;
+            }
+            let (tfdt, _) = one(&kids, b"tfdt");
+            assert_eq!(out[tfdt + 8], 1, "tfdt version");
+            let t = u64::from_be_bytes(out[tfdt + 12..tfdt + 20].try_into().unwrap());
+            out[tfdt + 12..tfdt + 20].copy_from_slice(&(t - lead).to_be_bytes());
+            lowered += 1;
+        }
+    }
+    assert!(lowered > 0, "no fragment of track {id}");
+    out
+}
+
+/// `e` in the `mvhd` timescale `mts`, in the timescale `ts`, half up.
+fn half_up(e: u64, ts: u32, mts: u32) -> u64 {
+    (2 * e * u64::from(ts) + u64::from(mts)) / (2 * u64::from(mts))
+}
+
+/// The patched copy parses back with the edit list `[e empty, seg from m]` on track `id`, whose
+/// first sample has decode time 0.
+fn check_shape(file: &[u8], id: u32, e: u64, seg: u64, m: i64) {
+    let lim = isobmff::Limits::default();
+    let cancel = AtomicBool::new(false);
+    let c = isobmff::parse_movie(file, &lim, &cancel).unwrap();
+    let t = c.tracks.iter().find(|t| t.id == id).unwrap();
+    let edit = |segment_duration, media_time| isobmff::Edit {
+        segment_duration,
+        media_time,
+        rate_integer: 1,
+        rate_fraction: 0,
+    };
+    assert_eq!(t.edits, [edit(e, -1), edit(seg, m)]);
+    let first = t
+        .samples(Cursor::new(file), &lim, &cancel)
+        .next()
+        .unwrap()
+        .unwrap();
+    assert_eq!(first.dts, 0);
+}
+
+#[test]
+fn empty_edit_proof_files() {
+    let _g = serial();
+    let lim = isobmff::Limits::default();
+    let cancel = AtomicBool::new(false);
+    // A: audio late (`aac_late.mov`); B: video late (`video_late.mov`).
+    for (name, case, handler) in [
+        ("aac_late.mov", "A", b"soun"),
+        ("video_late.mov", "B", b"vide"),
+    ] {
+        let src = fixture(name);
+        let today = copy(&src, &cap360()).unwrap();
+        let s = isobmff::parse_movie(&src, &lim, &cancel).unwrap();
+        let t = s.tracks.iter().find(|t| &t.handler.0 == handler).unwrap();
+        let [empty, edit] = t.edits[..] else {
+            panic!("{name}: edits {:?}", t.edits)
+        };
+        assert_eq!(empty.media_time, -1, "{name}: no lead");
+        let (_, _, now) = elst(&today, t.id);
+        let m = now.last().unwrap().1;
+        let lead = half_up(empty.segment_duration, t.timescale, s.timescale);
+        let (e, seg) = (empty.segment_duration, edit.segment_duration);
+        let patched = lead_as_empty_edit(&today, t.id, e, lead, seg, m);
+        check_shape(&patched, t.id, e, seg, m);
+        eprintln!("{case}: source {:?}, today {now:?}, lead {lead}", t.edits);
+        keep_raw(&format!("{case}_src.mov"), &src);
+        keep_raw(&format!("{case}_today.mp4"), &today);
+        keep_raw(&format!("{case}_edit.mp4"), &patched);
+    }
+    // C: a lead and a priming `media_time` above 0: `aac_late.mov` with its audio edit at
+    // `media_time` 1024 and `seg` 982 (the media from 1024 to its end, 47104 samples at 48 kHz,
+    // rounded up into the `mvhd` timescale 1000).
+    let mut src = fixture("aac_late.mov");
+    let s = isobmff::parse_movie(&src, &lim, &cancel).unwrap();
+    let t = sound(&s);
+    let (at, size, entries) = elst(&src, t.id);
+    assert_eq!(entries, [(500, -1), (1003, 0)]);
+    let new = elst_box(&[(500, -1), (982, 1024)]);
+    assert_eq!(new.len(), size);
+    src[at..at + size].copy_from_slice(&new);
+    let today = copy(&fixture("aac_late.mov"), &cap360()).unwrap();
+    let patched = lead_as_empty_edit(&today, t.id, 500, 24000, 982, 1024);
+    check_shape(&patched, t.id, 500, 982, 1024);
+    keep_raw("C_src.mov", &src);
+    keep_raw("C_edit.mp4", &patched);
+}

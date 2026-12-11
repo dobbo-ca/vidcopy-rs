@@ -202,6 +202,13 @@ aac_mov() {
 aac_mov aac_v1.mov 30 "$tone2" 128k
 aac_mov aac6_v1.mov 30 "$tone6" 384k
 aac_mov aac_late.mov 45 "$tone2" 128k -itsoffset 0.521333
+# video_late.mov: the video starts 500 ms late (an empty edit before the video, -itsoffset on its
+# input), the AAC audio at 0 with its priming edit; 1.5 s of tone. For the empty-edit proof.
+tone15="${tone2%:d=1}:d=1.5"
+ff -cpuflags 0 -itsoffset 0.5 -f lavfi -i testsrc2=size=320x180:rate=30 -f lavfi -i "$tone15" \
+	-map 0:v -map 1:a -frames:v 30 -pix_fmt yuv420p \
+	-c:v libx265 -preset fast $ffbt709 -x265-params "$one:$bt709:keyint=1:bframes=0" \
+	-c:a aac -b:a 128k $quick video_late.mov
 frag="-movflags +empty_moov+default_base_moof+skip_trailer -frag_duration 1000000"
 ff -i aac_v1.mov -map 0 -c copy $frag $quick raw_v1.mov
 ff -i aac6_v1.mov -map 0 -c copy $frag $quick raw6_v1.mov
@@ -210,6 +217,7 @@ files="m4.mov m4a.mov hdr.mov pq.mov unspec.mov two_video.mov audio.mov"
 files="$files m4_full.mp4 m4a_full.mp4 m4_8s.mov tapt.mov hdr_boxes.mov"
 files="$files bt601_625.mov bt601_525.mov pq_sei.mov pq_boxes.mov pq_boxes_differ.mov"
 files="$files pq_mdcv_differ.mov aac_v1.mov aac6_v1.mov aac_late.mov raw_v1.mov raw6_v1.mov"
+files="$files video_late.mov"
 echo "fixture SHA-256 (tests/fixtures/SHA256SUMS):"
 # shellcheck disable=SC2086
 sha256sum $files

@@ -164,10 +164,46 @@ func same(_ s0: Audio, _ c0: Audio) throws {
     throw Fail(st == ct ? "pcm differs" : "speakers differ: source tones \(st), copy tones \(ct)")
 }
 
+
+/// The empty-edit proof (`check DIR proof`): for each case, the source and the copy with the
+/// lead as an empty edit (`<case>_edit.mp4`) must give the same sound at the same time and the
+/// same distance to the first video frame. Today's copy (`<case>_today.mp4`) is reported only.
+func proof(_ dir: URL) async -> Bool {
+    var ok = true
+    for (name, today) in [("A", true), ("B", true), ("C", false)] {
+        do {
+            let s = try await read(dir.appendingPathComponent("\(name)_src.mov"))
+            print("  \(name)_src.mov: \(describe(s)), first video \(s.video.map { "\($0)" } ?? "none")")
+            if today {
+                let t = try await read(dir.appendingPathComponent("\(name)_today.mp4"))
+                print("  \(name)_today.mp4: \(describe(t)), first video \(t.video.map { "\($0)" } ?? "none")")
+                do {
+                    try same(s, t)
+                    print("report \(name) today: in sync")
+                } catch {
+                    print("report \(name) today: \(error)")
+                }
+            }
+            let c = try await read(dir.appendingPathComponent("\(name)_edit.mp4"))
+            print("  \(name)_edit.mp4: \(describe(c)), first video \(c.video.map { "\($0)" } ?? "none")")
+            try same(s, c)
+            print("ok proof \(name)")
+        } catch {
+            print("FAIL proof \(name): \(error)")
+            ok = false
+        }
+    }
+    return ok
+}
+
 @main
 struct Check {
     static func main() async {
         let dir = URL(fileURLWithPath: CommandLine.arguments[1])
+        if CommandLine.arguments.count > 2, CommandLine.arguments[2] == "proof" {
+            let ok = await proof(dir)
+            exit(ok ? 0 : 1)
+        }
         // Name, source, copy, channels.
         let pairs: [(String, String, String, Int)] = [
             ("m4a_full (control)", "m4a_full.mp4", "m4a_full.av1.mp4", 2),

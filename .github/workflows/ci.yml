@@ -49,6 +49,11 @@ jobs:
       - name: Files for the macos job
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with: { name: macos-files, path: quality/macos, retention-days: 7, if-no-files-found: error }
+      - name: Empty-edit proof, ffprobe (tests/proof/ffprobe.sh)
+        if: success() || failure()
+        run: |
+          cat quality/proof/ffprobe.txt
+          ! grep -q "^FAIL" quality/proof/ffprobe.txt
   # The QuickTime AAC copies read with AVFoundation (tests/macos/check.swift): one audio track
   # each, the right tone on every speaker, the same PCM as the source at the same times. The audio
   # formats as macOS reports them (afinfo of the AAC sources, the copies and the raw files) are
@@ -70,3 +75,30 @@ jobs:
         run: |
           swiftc -parse-as-library -O tests/macos/check.swift -o check
           ./check files
+      - name: Empty-edit proof, AVFoundation (check.swift proof)
+        if: success() || failure()
+        run: ./check files proof
+  # The empty-edit proof in Chrome stable and Firefox (tests/proof/browsers.mjs): progressive
+  # playback of the copies with the lead as an empty edit must be in sync; today's copies and MSE are
+  # information only. Inside the Playwright image (root in the container, no sudo on the runner).
+  proof-browsers:
+    needs: pipeline
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    container:
+      image: mcr.microsoft.com/playwright:v1.66.0-noble@sha256:34fd38488e4367bb217f88795119f8f07eb2822ee8684d7f24d3430945319bbe
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: { lfs: false, persist-credentials: false }
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with: { name: macos-files, path: files }
+      - name: Chrome stable, AAC for Firefox, an audio sink
+        run: |
+          apt-get update -q
+          apt-get install -y -q --no-install-recommends libavcodec60 pulseaudio
+          pulseaudio -D --exit-idle-time=-1 || true
+          cd tests/proof
+          npm install --no-save --no-audit --no-fund playwright@1.66.0
+          npx playwright install chrome
+      - name: Empty-edit proof, browsers
+        run: node tests/proof/browsers.mjs files
