@@ -106,7 +106,7 @@ information only: no score fails the job, only a measurement that cannot run.
 | `share_vfr` | `src/cap.rs` | `ts` 600, gaps 15, 25, 10 for 91 frames, q70 exactly at the share `625 * Δ` and q85 twice it: q70 every frame; the window, recomputed in the test, is 375,000 B exactly from frame 35 and 371,875 B at the last frame (previous gap); q70 one byte over its share goes to q55 |
 | `single_frame` | `src/cap.rs` | no gap: only `5U >= 4B` (`B` 540,000 passes, 540,001 fails); the same frame with a gap fails |
 | `errors` | `src/cap.rs` | `ts = 0`, a repeated or decreasing `pts`, a 302nd frame in one second (`Timing`), and `encode`'s own error |
-| `av1_levels` | `src/cap.rs` | every row of the level table in [pipeline.md](pipeline.md); reserved indices and 5.2 and above are `LevelLimit`; the display rates of the design rows (640x360 at 30 and 60, 1080p at 60, 120 and 240) fit their levels |
+| `av1_levels` | `src/cap.rs` | every row of the level table in [pipeline.md](pipeline.md); reserved indices and 5.0 and above are `LevelLimit`; the display rates of the design rows (640x360 at 30 and 60, 1080p at 60) fit their levels |
 | `mdcv_vector` | `src/sei.rs` | the BT.2020 and Display P3 1000/0.005 cd/m2 vectors of [pipeline.md](pipeline.md), each value worked by hand |
 | `mdcv_edges` | `src/sei.rs` | the largest chromaticity (49999) and minimum luminance (2,621,439,999) that fit, one more (and `u32::MAX`) is `Unsupported(Sei)`; the largest maximum luminance; 23 and 25 bytes; rounding up and down |
 | `table` | `src/sei.rs` | dropped types give nothing; 5, 136, 147, 148 as private type 6 bytes; CLL byte for byte; T.35, frame packing and other types are `Sei`; the Dolby Vision T.35 prefix is `DolbyVision`; wrong CLL and MDCV sizes |

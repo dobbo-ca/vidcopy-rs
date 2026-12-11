@@ -28,7 +28,7 @@ pub struct Level {
     /// The bitrate cap in kbps (1000 bits per second): `MainMbps` x 1000 (1500 at 2.0), or for
     /// a Dolby Vision source the lower of that and the DV level's main-tier limit.
     pub cap_kbps: u32,
-    /// `MainCR`: 2 up to 3.1, 4 at 4.x, 6 at 5.0, 8 from 5.1.
+    /// `MainCR`: 2 up to 3.1, 4 at 4.x.
     pub main_cr: u32,
     /// `MaxDisplayRate`, luma samples per second.
     pub max_display_rate: u64,
@@ -36,9 +36,10 @@ pub struct Level {
 
 impl Level {
     /// The Main-tier numbers of AV1 `seq_level_idx` (`(major - 2) * 4 + minor`), from the
-    /// spec's Annex A.3 table (as in libaom `av1_level_defs`): 2.0, 2.1, 3.0, 3.1, 4.0, 4.1, 5.0
-    /// and 5.1. Any other index, a higher level or one the spec leaves undefined, is
-    /// `Unsupported(LevelLimit)`: 5.1 is the highest level a copy may use.
+    /// spec's Annex A.3 table (as in libaom `av1_level_defs`): 2.0, 2.1, 3.0, 3.1, 4.0 and 4.1.
+    /// Any other index, a higher level or one the spec leaves undefined, is
+    /// `Unsupported(LevelLimit)`: 4.1 is the highest level a copy may use until a level 5 copy
+    /// is proven to decode on hardware.
     pub fn av1(seq_level_idx: u8) -> Result<Self, Error> {
         let (cap_kbps, main_cr, max_display_rate) = match seq_level_idx {
             0 => (1500, 2, 4_423_680),
@@ -47,8 +48,6 @@ impl Level {
             5 => (10_000, 2, 31_950_720),
             8 => (12_000, 4, 70_778_880),
             9 => (20_000, 4, 141_557_760),
-            12 => (30_000, 6, 267_386_880),
-            13 => (40_000, 8, 534_773_760),
             _ => return Err(Error::Unsupported(Unsupported::LevelLimit)),
         };
         Ok(Self {
@@ -265,7 +264,7 @@ mod tests {
 
     #[test]
     fn av1_levels() {
-        // The design's table: 2.1 for M4, 3.0 at 640x360 60, 4.0/4.1 at 1080p30/60, 5.0/5.1.
+        // The design's table: 2.1 for M4, 3.0 at 640x360 60, 4.0/4.1 at 1080p30/60.
         assert_eq!(Level::av1(1), Ok(L21));
         let rows = [
             (0, 1500, 2, 4_423_680),
@@ -273,8 +272,6 @@ mod tests {
             (5, 10_000, 2, 31_950_720),
             (8, 12_000, 4, 70_778_880),
             (9, 20_000, 4, 141_557_760),
-            (12, 30_000, 6, 267_386_880),
-            (13, 40_000, 8, 534_773_760),
         ];
         for (idx, cap_kbps, main_cr, max_display_rate) in rows {
             let want = Level {
@@ -284,21 +281,19 @@ mod tests {
             };
             assert_eq!(Level::av1(idx), Ok(want), "{idx}");
         }
-        // Reserved indices (2.2, 2.3, 3.2, 3.3, 4.2, 4.3), 5.2 and above, and 31 (no level).
-        for idx in [2, 3, 6, 7, 10, 11, 14, 15, 16, 19, 23, 31] {
+        // Reserved indices (2.2, 2.3, 3.2, 3.3, 4.2, 4.3), 5.0 and above, and 31 (no level).
+        for idx in [2, 3, 6, 7, 10, 11, 12, 13, 14, 15, 16, 19, 23, 31] {
             assert_eq!(
                 Level::av1(idx),
                 Err(Error::Unsupported(Unsupported::LevelLimit)),
                 "{idx}"
             );
         }
-        // The display rates fit their rows: 640x360 at 30 and 60, 1080p at 60, 120 and 240.
+        // The display rates fit their rows: 640x360 at 30 and 60, 1080p at 60.
         assert!(230_400 * 30 <= Level::av1(1).unwrap().max_display_rate);
         assert!(230_400 * 60 > Level::av1(1).unwrap().max_display_rate);
         assert!(230_400 * 60 <= Level::av1(4).unwrap().max_display_rate);
         assert!(2_073_600 * 60 <= Level::av1(9).unwrap().max_display_rate);
-        assert!(2_073_600 * 120 <= Level::av1(12).unwrap().max_display_rate);
-        assert!(2_073_600 * 240 <= Level::av1(13).unwrap().max_display_rate);
     }
 
     #[test]
