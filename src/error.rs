@@ -249,6 +249,26 @@ mod tests {
         for (from, to) in cases {
             assert_eq!(Error::from(from.clone()), to, "{from:?}");
         }
+        // Every sample table isobmff's `CopiedTrack::read` refuses in an audio track (its `stbl`
+        // or a `traf`), and a `traf` `sgpd` or `sbgp`.
+        for what in [
+            "sdtp",
+            "padb",
+            "stdp",
+            "subs",
+            "stps",
+            "stsh",
+            "saiz",
+            "saio",
+            "fragment sample groups",
+            "group index",
+        ] {
+            assert_eq!(
+                Error::from(E::Unsupported(what)),
+                code(Unsupported::SampleTable),
+                "{what}"
+            );
+        }
     }
 
     #[test]

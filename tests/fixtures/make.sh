@@ -107,8 +107,29 @@ ff -f lavfi -i testsrc2=size=640x360:rate=30 -frames:v 3 -vf setsar=4/3 -pix_fmt
 	-c:v libx265 -preset fast $ffbt709 -x265-params "$one:$bt709" \
 	$mux tapt.mov
 
+# HDR boxes: the HDR recipe at 3 frames, with Display P3 mastering display and content light
+# level SEI and the same values in the hvc1 entry's mdcv and clli. ffmpeg 5.1.3's MOV muxer
+# writes mdcv and clli only from the input stream's side data, which no encoder sets, so the
+# first file gets a top-level mdcv and clli appended after its moov (the MOV demuxer reads both
+# into that side data wherever they are) and a stream copy writes them into the entry: primaries
+# G(13250,34500) B(7500,3000) R(34000,16000) WP(15635,16450), luminance 10000000 and 1 (units of
+# 0.0001 cd/m2); MaxCLL 1000, MaxFALL 400.
+ff -f lavfi -i testsrc2=size=640x360:rate=30 -frames:v 3 -pix_fmt yuv420p10le \
+	-c:v libx265 -preset fast \
+	-color_primaries bt2020 -color_trc arib-std-b67 -colorspace bt2020nc -color_range tv \
+	-x265-params "$one:colorprim=bt2020:transfer=arib-std-b67:colormatrix=bt2020nc:range=limited:master-display=G(13250,34500)B(7500,3000)R(34000,16000)WP(15635,16450)L(10000000,1):max-cll=1000,400" \
+	$mux hdr_boxes_es.mov
+{
+	cat hdr_boxes_es.mov
+	printf '\000\000\000\040mdcv\063\302\206\304\035\114\013\270\204\320\076\200\075\023\100\102'
+	printf '\000\230\226\200\000\000\000\001'
+	printf '\000\000\000\014clli\003\350\001\220'
+} >hdr_boxes_in.mov
+ff -i hdr_boxes_in.mov -map 0:v -c:v copy $mux hdr_boxes.mov
+rm hdr_boxes_es.mov hdr_boxes_in.mov
+
 files="m4.mov m4a.mov hdr.mov pq.mov unspec.mov two_video.mov audio.mov"
-files="$files m4_full.mp4 m4a_full.mp4 m4_8s.mov tapt.mov"
+files="$files m4_full.mp4 m4a_full.mp4 m4_8s.mov tapt.mov hdr_boxes.mov"
 echo "fixture SHA-256 (tests/fixtures/SHA256SUMS):"
 # shellcheck disable=SC2086
 sha256sum $files
