@@ -141,13 +141,17 @@ pub fn encode_av1<R: Read + Seek, W: Write>(
         .collect();
     let copied = sound
         .iter()
-        .map(|t| CopiedTrack::read(&movie, t, sh, &demux, cancel))
-        .collect::<Result<Vec<_>, _>>()?;
-    // `CopiedTrack::read` took one `mp4a` entry, one whole box, from each audio track.
-    for t in &sound {
-        let e = t.entries.first().ok_or(AUDIO)?;
-        mp4a_esds(&read_box(&cell, e.range)?).ok_or(AUDIO)?;
-    }
+        .map(|t| {
+            let c = CopiedTrack::read(&movie, t, sh, &demux, cancel)?;
+            // `CopiedTrack::read` took one `mp4a` entry, one whole box; the probe's 16 MiB
+            // raw cap bounds it.
+            let e = t.entries.first().ok_or(AUDIO)?;
+            let mut b = Vec::new();
+            read_into(&cell, e.range, &mut b)?;
+            mp4a_esds(&b).ok_or(AUDIO)?;
+            Ok(c)
+        })
+        .collect::<Result<Vec<_>, Error>>()?;
     let raw = RawHead::read(&movie, sh, &demux, cancel)?;
     let entry = track.entries.first().ok_or(CODEC)?;
     let kids = isobmff::children(sh, entry.range, &demux, cancel)?;
