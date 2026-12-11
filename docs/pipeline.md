@@ -185,6 +185,13 @@ messages after the fault. A picture hash that no check of the picture could use 
 `hash_type`, a wrong length, a second value of one type, no picture, past `max_metadata`) is refused
 the same way.
 
+A decoded picture hash (132 in a suffix SEI NAL unit) that cannot be checked is `Unsupported(Sei)`
+too, also from `strict_sei`: two hashes of one `hash_type` with different values on a picture, a
+hash without a picture (before the first slice of a sample, or after an end of sequence), a length
+that is not one value per plane, a `hash_type` above 2, and a hash past the 1 MiB of messages hevc
+keeps per picture. Hashes of different types and exact repeats are dropped as above; a suffix SEI
+in the `hvcC` has no picture and is not read.
+
 The time code goes into the private type only: av1-rs does not write `metadata_type` 5
 (timecode), whose payload is bit-packed.
 

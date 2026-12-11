@@ -75,6 +75,11 @@ primaries, transfer or matrix set to 9 is `Colour`, its width or height 2 larger
 compatibility flag 3 set, `general_profile_idc` 1, or the intra constraint flag clear (the SPS
 unchanged) is `SampleEntryBox`; the `m4a_full.mp4` `nclx` `colr` with the full-range bit
 set is `Colour`.
+Suffix picture hash SEIs added to `unspec.mov` (`hash_*`, `hashes_*`, `two_hash_*`,
+`reserved_hash_*`) are `Sei` for each rule of [pipeline.md](pipeline.md), and the same stream
+without the defect copies: two CRC values on one picture, a CRC before the first slice or after an
+end of sequence, a CRC of 5 or 2 bytes, `hash_type` 3, and a CRC one byte past the 1 MiB of kept
+messages. Hashes of all three types with a repeat, and a hash in the `hvcC`, copy.
 Cancel set when the copy seeks to the third video sample of `m4_full.mp4` is `Cancelled`. The peak heap of the `m4.mov` and `m4_8s.mov`
 copies (body to a buffer reserved up front) is within 10%, and the 8 s copy has 4 fragments.
 One 4096x2176 10-bit frame of noise, whose chroma makes the encoder split down to 8x8 blocks,
