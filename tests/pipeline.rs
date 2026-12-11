@@ -256,15 +256,19 @@ fn check(name: &str, size: (u32, u32), level: u8) -> Checked {
         assert_eq!(f.frame_type, 0, "key frame");
         frames.push(f);
     }
-    // Every checked copy is kept in `VIDCOPY_OUT` as `<stem>.av1.mp4`, for tools that read real
-    // copies (the SSIMULACRA2 measurement, tests/fixtures/score.sh, and other checkers).
+    keep(name, &file);
+    (frames, q_idx, file)
+}
+
+/// Every checked copy is kept in `VIDCOPY_OUT` as `<stem>.av1.mp4`, for tools that read real
+/// copies (the SSIMULACRA2 measurement, tests/fixtures/score.sh, and other checkers).
+fn keep(name: &str, file: &[u8]) {
     if let Some(dir) = std::env::var_os("VIDCOPY_OUT") {
         let dir = PathBuf::from(dir);
         std::fs::create_dir_all(&dir).unwrap();
         let stem = name.split('.').next().unwrap();
-        std::fs::write(dir.join(format!("{stem}.av1.mp4")), &file).unwrap();
+        std::fs::write(dir.join(format!("{stem}.av1.mp4")), file).unwrap();
     }
-    (frames, q_idx, file)
 }
 
 /// x265's user data unregistered SEI (its version string), carried as private metadata `[5] ++`.
@@ -315,6 +319,75 @@ fn hdr_hlg_metadata_on_every_frame() {
         let md = |t: u64| f.metadata.iter().find(|m| m.metadata_type == t);
         assert_eq!(md(2).unwrap().payload, mdcv);
         assert_eq!(md(1).unwrap().payload, [0x03, 0xe8, 0x01, 0x90]);
+    }
+}
+
+/// The whole `mdcv` and `clli` boxes of the video sample entry of `file`.
+fn entry_hdr_boxes(file: &[u8]) -> [Vec<u8>; 2] {
+    let cancel = AtomicBool::new(false);
+    let lim = isobmff::Limits::default();
+    let m = isobmff::parse_movie(file, &lim, &cancel).unwrap();
+    let entry = m.video_track().unwrap().entries[0].range;
+    let kids = isobmff::children(Cursor::new(file), entry, &lim, &cancel).unwrap();
+    [b"mdcv", b"clli"].map(|k| {
+        let (_, e) = kids.iter().find(|(c, _)| &c.0 == k).expect("mdcv or clli");
+        bytes(file, *e).to_vec()
+    })
+}
+
+#[test]
+fn hdr_boxes_kept_whole() {
+    let _g = serial();
+    let (frames, _, file) = check("hdr_boxes.mov", (640, 360), 1);
+    assert_eq!(frames.len(), 3);
+    // The recipe's values: G(13250,34500) B(7500,3000) R(34000,16000) WP(15635,16450), 1000
+    // and 0.0001 cd/m2; MaxCLL 1000, MaxFALL 400.
+    let mdcv: Vec<u8> = [0u8, 0, 0, 32]
+        .into_iter()
+        .chain(*b"mdcv")
+        .chain(
+            [13250u16, 34500, 7500, 3000, 34000, 16000, 15635, 16450]
+                .iter()
+                .flat_map(|v| v.to_be_bytes()),
+        )
+        .chain(10_000_000u32.to_be_bytes())
+        .chain(1u32.to_be_bytes())
+        .collect();
+    let clli = vec![
+        0u8, 0, 0, 12, b'c', b'l', b'l', b'i', 0x03, 0xe8, 0x01, 0x90,
+    ];
+    let src = entry_hdr_boxes(&fixture("hdr_boxes.mov"));
+    assert_eq!(src, [mdcv, clli], "source");
+    assert_eq!(entry_hdr_boxes(&file), src, "copy");
+}
+
+#[test]
+fn audio_sample_tables_refused() {
+    let _g = serial();
+    // The audio `sgpd` (ffmpeg's AAC `roll` group) renamed to each sample table the copy does
+    // not carry: the size is unchanged, so the file stays whole.
+    let src = fixture("m4a_full.mp4");
+    let cancel = AtomicBool::new(false);
+    let lim = isobmff::Limits::default();
+    let m = isobmff::parse_movie(&src, &lim, &cancel).unwrap();
+    let a = m.tracks.iter().find(|t| &t.handler.0 == b"soun").unwrap();
+    let (_, sgpd) = a
+        .other_boxes
+        .iter()
+        .find(|(k, _)| &k.0 == b"sgpd")
+        .expect("ffmpeg's AAC sgpd");
+    let at = sgpd.offset as usize + 4;
+    for kind in [
+        b"sdtp", b"padb", b"stdp", b"subs", b"stps", b"stsh", b"saiz", b"saio",
+    ] {
+        let mut f = src.clone();
+        f[at..at + 4].copy_from_slice(kind);
+        let r = copy(&f, &cap360());
+        assert_eq!(
+            r.err(),
+            Some(Error::Unsupported(Unsupported::SampleTable)),
+            "{kind:?}"
+        );
     }
 }
 
@@ -532,6 +605,7 @@ fn tapt_scaled_with_the_picture() {
         ..Params::default()
     };
     let file = copy(&src, &params).unwrap();
+    keep("tapt.mov", &file);
     let cancel = AtomicBool::new(false);
     let lim = isobmff::Limits::default();
     let s = isobmff::parse_movie(&src, &lim, &cancel).unwrap();

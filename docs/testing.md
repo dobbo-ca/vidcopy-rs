@@ -32,6 +32,12 @@ every GitHub-hosted x86-64 runner has FMA, so CI runs one variant. Nothing is do
 | `m4a_full.mp4` | the same at 2 s, all intra | 60 frames; the same, one fragment |
 | `m4_8s.mov` | `m4.mov` at 8 s (480 frames) | peak heap within 10% of `m4.mov`'s; 4 fragments |
 | `tapt.mov` | 640x360 at 30, 3 frames, 4:3 pixels, so ffmpeg's MOV muxer writes a `tapt` | at a cap of 180, the `tapt` scaled to 320x180 |
+| `hdr_boxes.mov` | `hdr.mov` at 3 frames with Display P3 mastering display SEI, and the same values in the `hvc1` entry's `mdcv` and `clli` (below) | 3 frames; the copy's `mdcv` and `clli` equal the source's |
+
+ffmpeg 5.1.3's MOV muxer writes `mdcv` and `clli` only from the input stream's side data, and
+no encoder sets it. So `hdr_boxes.mov` is muxed twice: the x265 output with a top-level `mdcv`
+and `clli` appended after its `moov` (printed by the script; ffmpeg's MOV demuxer reads them into
+the stream's side data wherever they are), then a stream copy, which writes them into the entry.
 
 The script prints the SHA-256 of every file and checks them against `tests/fixtures/SHA256SUMS`.
 A mismatch fails the job. A file with no entry fails it too, with the computed sums printed: when
@@ -54,7 +60,10 @@ size the pair's, `starts_with_SAP` 1, `SAP_type` 1); an audio sample in a fragme
 before the source `pts` of the next fragment's first video sample and not before that of its
 own fragment's (the first fragment's lower bound and the last's upper bound left open). The
 `tapt.mov` copy's `clef`, `prof` and
-`enof` are the source's scaled half up to 320x180. Cancel set when the copy seeks to the third
+`enof` are the source's scaled half up to 320x180. The `hdr_boxes.mov` source entry has the
+recipe's `mdcv` and `clli` bytes, and the copy's entry the same. The `m4a_full.mp4` audio `sgpd`
+(ffmpeg's AAC `roll` group) renamed in place to each of `sdtp`, `padb`, `stdp`, `subs`, `stps`,
+`stsh`, `saiz` and `saio` is `SampleTable`. Cancel set when the copy seeks to the third
 video sample of `m4_full.mp4` is `Cancelled`. The peak heap of the `m4.mov` and `m4_8s.mov`
 copies (body to a buffer reserved up front) is within 10%, and the 8 s copy has 4 fragments.
 The negative fixtures give their codes, and a `max_alloc` below 672 MiB is `LimitExceeded`
@@ -66,7 +75,7 @@ the test prints `m4a steps: q85=N q70=N q55=N q40=N q25=N lowered=N` (and the sa
 ## Quality
 
 The `pipeline` job ends with the `quality` stage: `tests/fixtures/score.sh` scores the m4a copy
-(`m4a.av1.mp4`; every copy the pipeline tests check is written to `$VIDCOPY_OUT` as `<stem>.av1.mp4`) against its source with SSIMULACRA2 (libjxl
+(`m4a.av1.mp4`; every copy the pipeline tests check, the `tapt.mov` copy at a cap of 180 included, is written to `$VIDCOPY_OUT` as `<stem>.av1.mp4`) against its source with SSIMULACRA2 (libjxl
 v0.11.2, built in the `ssimulacra2` stage). The copy is decoded with ffmpeg's libdav1d; the
 source's even frames (the ones the copy keeps, 60 of each) are scaled to 640x360 with zscale
 Lanczos-3 (yuvscale's filter); both go to RGB by the same zscale call (BT.709, limited range).
@@ -111,7 +120,7 @@ information only: no score fails the job, only a measurement that cannot run.
 | `mdcv_edges` | `src/sei.rs` | the largest chromaticity (49999) and minimum luminance (2,621,439,999) that fit, one more (and `u32::MAX`) is `Unsupported(Sei)`; the largest maximum luminance; 23 and 25 bytes; rounding up and down |
 | `table` | `src/sei.rs` | dropped types give nothing; 5, 136, 147, 148 as private type 6 bytes; CLL byte for byte; T.35, frame packing and other types are `Sei`; the Dolby Vision T.35 prefix is `DolbyVision`; wrong CLL and MDCV sizes |
 | `persisting_state_and_order` | `src/sei.rs` | MDCV, CLL, private order; a CLL on a dropped picture is carried on the next kept one and its UDU is not; an error leaves the state unchanged |
-| `isobmff_mapping`, `hevc_mapping`, `av1_mapping`, `yuvscale_mapping` | `src/error.rs` | the error tables of [pipeline.md](pipeline.md) |
+| `isobmff_mapping`, `hevc_mapping`, `av1_mapping`, `yuvscale_mapping` | `src/error.rs` | the error tables of [pipeline.md](pipeline.md); every audio sample table isobmff refuses, and a `traf` `sgpd` or `sbgp`, is `SampleTable` |
 | `budget_edge`, `thread_split` | `src/pipeline.rs` | the shares sum to 672 MiB, one byte less is `LimitExceeded`; the decode and encode thread split from 0 to 64 threads |
 | `colour_sets` | `src/pipeline.rs` | the allowed primaries, transfer and matrix codes; one outside each set is `Colour` |
 | `tkhd_and_clap_scaling` | `src/pipeline.rs` | 16.16 sizes scaled half up; `clap` scaled exactly and reduced; overflow is `ApertureBox` |

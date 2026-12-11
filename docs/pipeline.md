@@ -83,8 +83,9 @@ go where isobmff places them: top-level ones between `ftyp` and `moov`, `moov` c
 | Source | Code |
 |---|---|
 | no video track, or more than one | `VideoTrackCount` |
-| a track other than video and audio (`soun`): timed metadata (`mebx`), time code, text | `TrackType` |
+| a track other than video and audio (`soun`): timed metadata (`mebx`), time code, text; refused whole, whatever its boxes | `TrackType` |
 | an audio track isobmff does not copy (`CopiedTrack::read`) | by its error (Errors, below): `AudioCodec`, `SampleTable`, `EditList`, `Timing`, `ApertureBox`, `Container` |
+| an audio track with `sdtp`, `padb`, `stdp`, `subs`, `stps`, `stsh`, `saiz` or `saio` (in its `stbl` or a `traf`), or a `traf` `sgpd` or `sbgp` (from `CopiedTrack::read`) | `SampleTable` |
 | `emsg`, `prft` | `PositionalBox` |
 | data after the last box | `Container` |
 | a box in an audio track other than `udta`, `meta`, `uuid` and what the writer copies or rebuilds (`dinf`, `smhd`, `hdlr`, `sgpd`, `sbgp`); the sample tables and `tapt` that isobmff refuses keep its own code | `Container` |
@@ -99,6 +100,14 @@ go where isobmff places them: top-level ones between `ftyp` and `moov`, `moov` c
 | colour codes outside primaries {1, 9}, transfer {1, 13, 14, 15, 18}, matrix {1, 9}; no VUI | `Colour` |
 
 An absent chroma location counts as 0.
+
+Three boxes are accepted in the source and removed because they would be invalid in the copy:
+`iods` (the MPEG-4 Systems profile descriptor: its values describe the source codecs), `pnot`
+(the QuickTime preview pointer: it points to a preview atom the copy does not have) and a
+track's `minf/hdlr` (the QuickTime data handler: it names the data-reference handler of the
+source `dinf`, which the copy replaces with its own). `iods` and `pnot` are on the rebuilt list
+of the top-level and `moov` rule above; `minf/hdlr` is a track box the writer never copies (the
+audio track's allow-list names it, the video track keeps only its raw boxes).
 
 ## Errors
 
