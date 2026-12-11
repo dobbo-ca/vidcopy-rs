@@ -12,7 +12,7 @@ use std::collections::{BinaryHeap, VecDeque};
 use crate::arith::{abs, add, floor_div, mul, sub};
 use crate::{Error, Unsupported};
 
-const TIMING: Error = Error::Unsupported(Unsupported::Timing);
+const TIMING: Error = Error::Unsupported(Unsupported::Timing("timing"));
 
 /// The standard rates `sn/sd`, in this order (Standard rates).
 pub const STANDARD: [(u32, u32); 16] = [

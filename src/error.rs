@@ -16,7 +16,9 @@ pub enum Unsupported {
     /// The video timestamps cannot be copied: a timescale of 0, a presentation time outside
     /// `i64`, presentation order more than 16 frames deeper than decode order, an end of the
     /// source before the last presentation time, or no edit list and an end at or before 0.
-    Timing,
+    /// The detail is `"timing"`, or for the byte-cap guards (`docs/cap.md`) `"timing: window
+    /// over 301 frames"` and `"timing: pts not increasing"`.
+    Timing(&'static str),
     /// No video track, or a video track with no samples.
     VideoTrackCount,
     /// An AV1 copy frame fits neither the level's bitrate cap nor its compressed-size bound at

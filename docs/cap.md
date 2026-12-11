@@ -43,9 +43,11 @@ asks 10 then 0. If no step fits the result is `Unsupported(RateCap)`.
 ## Limits and errors
 
 The window holds at most 301 entries, the frame being checked included (the rate plan's `s_max`
-cap; every level rejects more than 300). A 302nd frame within one second, a `pts` not above the
-previous one, `ts = 0`, or an arithmetic overflow is `Unsupported(Timing)`. Errors from `encode`
-pass through unchanged.
+cap; every level rejects more than 300). A 302nd frame within one second is
+`Unsupported(Timing("timing: window over 301 frames"))`, a `pts` not above the previous one is
+`Unsupported(Timing("timing: pts not increasing"))`; the kept-set rules make both impossible, so
+they are guards. `ts = 0` or an arithmetic overflow is `Unsupported(Timing("timing"))`. Errors from
+`encode` pass through unchanged.
 
 ## Golden vectors
 
