@@ -165,9 +165,7 @@ pub fn encode_av1<R: Read + Seek, W: Write>(
         return Err(COLOUR);
     }
     let src_size = (info.width, info.height);
-    if !(16..=2160).contains(&info.width.min(info.height)) {
-        return Err(Error::Unsupported(Unsupported::Size));
-    }
+    check_short_side(info.width, info.height)?;
     let ts = track.timescale;
 
     // Walk A: the end of the source and the frame-rate class, in one pass.
@@ -600,6 +598,15 @@ fn check_format(info: &hevc::Info) -> Result<(), Error> {
 
 /// The colour codes the copy takes: primaries 1 and 9, transfer 1, 13, 14, 15 and 18, matrix 1
 /// and 9.
+/// The source short side must be in 16..=2160 (the allow-list's size row).
+fn check_short_side(w: u32, h: u32) -> Result<(), Error> {
+    if (16..=2160).contains(&w.min(h)) {
+        Ok(())
+    } else {
+        Err(Error::Unsupported(Unsupported::Size))
+    }
+}
+
 fn colour_allowed(v: &hevc::Vui) -> bool {
     matches!(v.colour_primaries, 1 | 9)
         && matches!(v.transfer_characteristics, 1 | 13 | 14 | 15 | 18)
@@ -1207,6 +1214,15 @@ mod tests {
         assert_eq!(threads(8), (2, 6));
         assert_eq!(threads(16), (4, 8));
         assert_eq!(threads(64), (16, 8));
+    }
+
+    #[test]
+    fn short_side_range() {
+        let size = Err(Error::Unsupported(Unsupported::Size));
+        assert_eq!(check_short_side(16, 16), Ok(()));
+        assert_eq!(check_short_side(3840, 2160), Ok(()));
+        assert_eq!(check_short_side(100, 15), size);
+        assert_eq!(check_short_side(4096, 2162), size);
     }
 
     #[test]

@@ -1,21 +1,26 @@
 //! The copy's luma size and chroma siting (`docs/rate.md`, Size and Chroma siting).
 
-use crate::Error;
+use crate::{Error, Unsupported};
 
 /// The copy's luma size `(w, h)` for a source of `w x h`. `cap` is the short-side cap: 1080 by
 /// default, any value in `16..=1080` for a test, `None` for no cap (full resolution).
 ///
-/// The short side becomes `min(short, cap)` rounded down to even; the long side becomes
+/// With no cap the copy keeps the source size, odd sides included (no scaling). With a cap the
+/// short side becomes `min(short, cap)` rounded down to even; the long side becomes
 /// `long * S / short` rounded to the nearest even number, an exact tie rounding down. So an odd
 /// short side is scaled by one pixel, and the target is never larger than the source on either
-/// axis (checked; a violation is an error, not a panic).
+/// axis (checked; a violation is an error, not a panic). The short-side range (16..=2160) is
+/// checked by the probe, not here.
 pub fn size(w: u32, h: u32, cap: Option<u32>) -> Result<(u32, u32), Error> {
     const SIZE: Error = Error::Invalid("size");
-    if cap.is_some_and(|c| !(16..=1080).contains(&c)) {
+    let (long, short) = (w.max(h), w.min(h));
+    let Some(cap) = cap else {
+        return if short == 0 { Err(SIZE) } else { Ok((w, h)) };
+    };
+    if !(16..=1080).contains(&cap) {
         return Err(Error::Invalid("short-side cap"));
     }
-    let (long, short) = (w.max(h), w.min(h));
-    let s = cap.map_or(short, |c| short.min(c)) & !1;
+    let s = short.min(cap) & !1;
     if s == 0 {
         return Err(SIZE);
     }
@@ -64,7 +69,7 @@ pub fn siting(src: Option<u8>) -> Result<(Option<u8>, ChromaSamplePosition), Err
         None => Ok((None, ChromaSamplePosition::Unknown)),
         Some(2) => Ok((Some(2), ChromaSamplePosition::Colocated)),
         Some(0 | 1 | 3 | 4 | 5) => Ok((Some(0), ChromaSamplePosition::Vertical)),
-        Some(_) => Err(Error::Invalid("chroma_sample_loc_type")),
+        Some(_) => Err(Error::Unsupported(Unsupported::Colour)),
     }
 }
 
@@ -88,8 +93,8 @@ mod tests {
         assert_eq!(size(1922, 1082, Some(1080)), Ok((1918, 1080)));
         // An odd short side is scaled by one pixel: 1279 * 718 / 719 = 1277.2 -> 1278.
         assert_eq!(size(1279, 719, Some(1080)), Ok((1278, 718)));
-        assert_eq!(size(641, 361, None), Ok((640, 360)));
-        // No cap: an even source is unchanged.
+        // No cap (the full-resolution opt-in): the source size is kept, odd sides included.
+        assert_eq!(size(641, 361, None), Ok((641, 361)));
         assert_eq!(size(3840, 2160, None), Ok((3840, 2160)));
         assert_eq!(size(17, 16, Some(16)), Ok((16, 16)));
         assert_eq!(size(16, 16, Some(16)), Ok((16, 16)));
@@ -100,7 +105,7 @@ mod tests {
         for cap in [Some(0), Some(15), Some(1081)] {
             assert_eq!(size(1920, 1080, cap), Err(Error::Invalid("short-side cap")));
         }
-        assert_eq!(size(1, 100, None), Err(Error::Invalid("size")));
+        assert_eq!(size(1, 100, Some(16)), Err(Error::Invalid("size")));
         assert_eq!(size(0, 0, None), Err(Error::Invalid("size")));
     }
 
@@ -108,7 +113,8 @@ mod tests {
     fn size_never_grows() {
         for w in 1..=80u32 {
             for h in 1..=80u32 {
-                for cap in [None, Some(16), Some(40)] {
+                assert_eq!(size(w, h, None), Ok((w, h)));
+                for cap in [Some(16), Some(40)] {
                     if let Ok((tw, th)) = size(w, h, cap) {
                         assert!(tw <= w && th <= h && tw.is_multiple_of(2) && th.is_multiple_of(2));
                     }
@@ -128,7 +134,8 @@ mod tests {
             (Some(3), Ok((Some(0), Vertical))),
             (Some(4), Ok((Some(0), Vertical))),
             (Some(5), Ok((Some(0), Vertical))),
-            (Some(6), Err(Error::Invalid("chroma_sample_loc_type"))),
+            (Some(6), Err(Error::Unsupported(Unsupported::Colour))),
+            (Some(255), Err(Error::Unsupported(Unsupported::Colour))),
         ];
         for (src, want) in table {
             assert_eq!(siting(src), want, "{src:?}");

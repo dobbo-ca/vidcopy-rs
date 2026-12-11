@@ -158,14 +158,15 @@ or drop per frame, `short_gap`, `g_min`, `s_max`, with a window queue bounded at
 `scale::size(w, h, cap)`. `cap` is the short-side cap: 1080 by default, `None` for full
 resolution, and any value in `16..=1080` for tests.
 
-- Short side `S = min(short, cap)` rounded down to even (`S = short` rounded down to even with
-  no cap).
+- No cap: the copy keeps the source size, odd sides included (no scaling).
+- With a cap: short side `S = min(short, cap)` rounded down to even.
 - Long side `long * S / short` rounded to the nearest even number, an exact tie rounding down.
-- An odd short side is therefore scaled by one pixel. The target never exceeds the source on
-  either axis; a violation is an error, never a panic, and so is a short side below 2.
+- So with a cap an odd short side is scaled by one pixel. The target never exceeds the source on
+  either axis; a violation is an error, never a panic, and so is a short side that rounds to 0.
+- The source short side must be in 16..=2160; the probe checks that (`Unsupported(Size)`).
 
 Vectors: 1281x720 at short side 720 is 1280x720 (the tie). 1280x720 at cap 360 is 640x360.
-1279x719 at cap 1080 is 1278x718.
+1279x719 at cap 1080 is 1278x718. 641x361 with no cap is 641x361.
 
 ## Chroma siting
 
@@ -178,7 +179,7 @@ Vectors: 1281x720 at short side 720 is 1280x720 (the tie). 1280x720 at cap 360 i
 | 1, 3, 4, 5 | 0 (resampled in the same pass, also at identity size) | `CSP_VERTICAL` |
 | unspecified | the samples unchanged | `CSP_UNKNOWN` |
 
-A known siting is never signalled as unknown.
+A known siting is never signalled as unknown. A value above 5 is `Unsupported(Colour)`.
 
 ## Golden vectors
 
