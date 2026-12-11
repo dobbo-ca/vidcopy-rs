@@ -102,7 +102,8 @@ go where isobmff places them: top-level ones between `ftyp` and `moov`, `moov` c
 | an entry other than `hvc1`, `hev1` | `Codec` |
 | an entry child outside `hvcC colr pasp clap mdcv clli amve btrt fiel`, a repeated one, an ICC `colr`, an interlaced `fiel` | `SampleEntryBox` |
 | a video entry width or height other than the SPS size after the conformance window | `SampleEntryBox` |
-| colour codes outside primaries {1, 9}, transfer {1, 13, 14, 15, 18}, matrix {1, 9}; no VUI | `Colour` |
+| colour codes outside primaries {1, 2, 5, 6, 9}, transfer {1, 2, 6, 13, 14, 15, 16, 18}, matrix {1, 2, 5, 6, 9} (each field on its own; the copy keeps the codes, 2 included); no VUI | `Colour` |
+| an MDCV (137) or CLL (144) SEI message, in the `hvcC` or a sample, whose payload differs from the entry's `mdcv` or `clli` payload when the entry has that box (both have the same layout; the SEI length rule comes first) | `Colour` |
 | an `nclx` or `nclc` `colr` whose primaries, transfer or matrix differ from the VUI's, or an `nclx` full-range flag other than `video_full_range_flag` | `Colour` |
 | `hvcC` bytes 1..13 (ISO/IEC 14496-15 8.3.3.1: `general_profile_space`, `general_tier_flag` and `general_profile_idc` in byte 1, the compatibility flags in bytes 2..6, the 48 constraint flags in bytes 6..12, `general_level_idc` in byte 12) other than the SPS's | `SampleEntryBox` |
 | none of Main, Main 10 (H.265 A.3.2, A.3.3), Main Intra or Main 10 Intra (A.3.5, Table A.2) from the SPS: `general_profile_idc` 1 or flag[1], 2 or flag[2], or 4 or flag[4] with the constraint flags `max_12bit` to `one_picture_only` equal to the Main Intra or Main 10 Intra row (`lower_bit_rate` either); not 4:2:0; luma and chroma depths that differ or are not 8 or 10 | `ChromaOrDepth` |
