@@ -1,11 +1,11 @@
 // The macOS check of the QuickTime AAC copies (CI only, `.github/workflows/ci.yml`, job `macos`).
-// For each copy, AVFoundation must see one audio track with the expected channels at 48 kHz, decode
-// the right tone on every speaker (the fixtures put one tone on each channel), and decode the same
-// PCM as from its source from the first frame of sound: the same samples, at the same time, to the
-// same end, and at the same distance from the first video sample. If the source decodes in another
-// channel order, the check names the order and needs the right tones in the copy. m4a_full is the
-// control (an ISO source). The raw files (a QuickTime entry kept under an ISO brand) are reported
-// only.
+// For each copy, AVFoundation must see one audio track with the expected channels at 48 kHz and
+// decode the same PCM as from its source, both read to the same explicit layout (stereo or
+// `MPEG_5_1_D`), from the first frame of sound: the same samples, at the same time, to the same
+// end, and at the same distance from the first video sample. So every tone (one per channel in the
+// fixtures) plays on the same speaker as from the source; a difference names the tones. m4a_full
+// is the control (an ISO source). The raw files (a QuickTime entry kept under an ISO brand) are
+// reported only.
 //
 // Usage: check DIR, where DIR holds the sources and the copies (`<stem>.av1.mp4`).
 
@@ -128,12 +128,6 @@ func tone(_ a: Audio, _ c: Int) -> Int {
     return Int(best.f)
 }
 
-/// The tone on each channel, in the order the reader asked for: stereo L R, or `MPEG_5_1_D`
-/// (C L R Ls Rs LFE). ffmpeg's input order is FL FR FC LFE BL BR at 440 660 880 60 1100 1320.
-func expected(_ channels: Int) -> [Int] {
-    channels == 6 ? [880, 440, 660, 1100, 1320, 60] : [440, 660]
-}
-
 /// `a` from its first frame that is not all zero: a reader can fill an empty edit with silence.
 func sound(_ a: Audio) -> Audio {
     let first = stride(from: 0, to: a.pcm.count, by: a.channels).first { i in
@@ -151,10 +145,10 @@ func describe(_ a: Audio) -> String {
     return "start \(a.start), \(a.pcm.count / a.channels) frames, sound from \(s.start), tones \(tonesOf)"
 }
 
-/// The copy `c` against its source `s`, from the first frame of sound. The PCM must be equal, or
-/// equal up to the order of the channels when the copy carries the right tone on every speaker;
-/// the return names such an order.
-func same(_ s0: Audio, _ c0: Audio) throws -> String {
+/// The copy `c` against its source `s`, from the first frame of sound, both read to the same
+/// explicit layout (stereo or `MPEG_5_1_D`): the PCM must be equal, so every tone is on the same
+/// speaker as in the source.
+func same(_ s0: Audio, _ c0: Audio) throws {
     let (s, c) = (sound(s0), sound(c0))
     guard s.channels == c.channels else { throw Fail("channels \(s.channels) \(c.channels)") }
     guard s.start == c.start else { throw Fail("sound starts \(s.start) \(c.start)") }
@@ -164,25 +158,17 @@ func same(_ s0: Audio, _ c0: Audio) throws -> String {
     guard s.pcm.count == c.pcm.count else {
         throw Fail("end \(s.pcm.count / s.channels) \(c.pcm.count / c.channels) frames")
     }
-    if s.pcm.elementsEqual(c.pcm, by: { $0.bitPattern == $1.bitPattern }) { return "" }
-    let bits = { (a: Audio, k: Int) in channel(a, k).map(\.bitPattern) }
-    let src = (0..<s.channels).map { bits(s, $0) }
-    let order = (0..<c.channels).map { k in src.firstIndex(of: bits(c, k)) }
-    guard order.allSatisfy({ $0 != nil }) && Set(order).count == c.channels else {
-        throw Fail("pcm differs")
-    }
-    let got = (0..<c.channels).map { tone(c, $0) }
-    guard got == expected(c.channels) else {
-        throw Fail("channel order: copy tones \(got), source channels \(order.map { $0! })")
-    }
-    return ", the source in another channel order: copy channel k is source channel \(order.map { $0! })"
+    if s.pcm.elementsEqual(c.pcm, by: { $0.bitPattern == $1.bitPattern }) { return }
+    // Both readers map to the same layout, so a channel order difference is a speaker difference.
+    let (st, ct) = ((0..<s.channels).map { tone(s, $0) }, (0..<c.channels).map { tone(c, $0) })
+    throw Fail(st == ct ? "pcm differs" : "speakers differ: source tones \(st), copy tones \(ct)")
 }
 
 @main
 struct Check {
     static func main() async {
         let dir = URL(fileURLWithPath: CommandLine.arguments[1])
-        // Name, source, copy, channels. The control's tones are not the fixtures' tones.
+        // Name, source, copy, channels.
         let pairs: [(String, String, String, Int)] = [
             ("m4a_full (control)", "m4a_full.mp4", "m4a_full.av1.mp4", 2),
             ("aac_v1", "aac_v1.mov", "aac_v1.av1.mp4", 2),
@@ -200,12 +186,8 @@ struct Check {
                 guard c.channels == channels, c.rate == 48000 else {
                     throw Fail("copy: \(c.channels) channels at \(c.rate) Hz")
                 }
-                let got = (0..<channels).map { tone(c, $0) }
-                if source.hasPrefix("aac"), got != expected(channels) {
-                    throw Fail("copy tones \(got), expected \(expected(channels))")
-                }
-                let note = try same(s, c)
-                print("ok \(name)\(note)")
+                try same(s, c)
+                print("ok \(name)")
             } catch {
                 print("FAIL \(name): \(error)")
                 failed = true
