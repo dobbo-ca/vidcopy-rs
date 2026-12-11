@@ -88,6 +88,7 @@ go where isobmff places them: top-level ones between `ftyp` and `moov`, `moov` c
 | an audio track isobmff does not copy (`CopiedTrack::read`) | by its error (Errors, below): `AudioCodec`, `SampleTable`, `EditList`, `Timing`, `ApertureBox`, `Container` |
 | `emsg`, `prft` | `PositionalBox` |
 | data after the last box | `Container` |
+| a box in an audio track other than `udta`, `meta`, `uuid` and what the writer copies or rebuilds (`dinf`, `smhd`, `hdlr`, `sgpd`, `sbgp`); the sample tables and `tapt` that isobmff refuses keep its own code | `Container` |
 | a top-level or `moov` box that is not `udta`, `meta` or `uuid` and that the writer does not rebuild (`mdat`, `free`, `skip`, `wide`, `pnot`, `mvex`, `sidx`, `styp`, `mfra`, `mfro`, `ssix`, `iods`, ...) | `Container` |
 | raw metadata boxes over 16 MiB | `MetadataSize` |
 | a `meta` at any level whose `iloc` has an extent at a file offset (construction method 0), or a `meta` that cannot be read | `Container` |

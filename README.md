@@ -10,7 +10,7 @@ source.
 
 Status: first release in progress. `encode_av1` copies an HEVC source with one video track to
 AV1, with its AAC (`mp4a`) audio tracks copied sample for sample, its raw metadata boxes
-(`udta`, `meta`, `uuid`) byte for byte and its `tapt` scaled. Other tracks and codecs, raw boxes isobmff cannot place, other top-level or `moov` boxes, `tref` and `iloc` file
+(`udta`, `meta`, `uuid`) byte for byte and its `tapt` scaled. Other tracks and codecs, raw boxes isobmff cannot place, other top-level, `moov` or audio-track boxes, `tref` and `iloc` file
 offsets fail closed with an `Unsupported` code (docs/pipeline.md, Probe); the boxes inside the
 video track that the re-encode rebuilds are not carried over. The pipeline crates are git dependencies pinned by
 rev:

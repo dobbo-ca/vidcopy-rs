@@ -476,6 +476,36 @@ fn probe(movie: &isobmff::Movie) -> Result<&Track, Error> {
     if head.iter().any(|(k, _)| !raw(k) && !REBUILT.contains(k)) {
         return Err(CONTAINER);
     }
+    // An audio track keeps only what `CopiedTrack` copies or rebuilds; isobmff names the tables
+    // it refuses (`SampleTable`) and an audio `tapt` (`ApertureBox`) itself.
+    let audio_box = |k: &isobmff::FourCc| {
+        raw(k)
+            || matches!(
+                &k.0,
+                b"dinf"
+                    | b"smhd"
+                    | b"hdlr"
+                    | b"sgpd"
+                    | b"sbgp"
+                    | b"tapt"
+                    | b"sdtp"
+                    | b"padb"
+                    | b"stdp"
+                    | b"subs"
+                    | b"stps"
+                    | b"stsh"
+                    | b"saiz"
+                    | b"saio"
+            )
+    };
+    let audio_ok = movie
+        .tracks
+        .iter()
+        .filter(|t| &t.handler.0 == b"soun")
+        .all(|t| t.other_boxes.iter().all(|(k, _)| audio_box(k)));
+    if !audio_ok {
+        return Err(CONTAINER);
+    }
     let top = movie
         .other_boxes
         .iter()
