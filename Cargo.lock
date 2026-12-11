@@ -5,7 +5,7 @@ version = 4
 [[package]]
 name = "av1"
 version = "0.1.0"
-source = "git+https://github.com/dobbo-ca/av1-rs?rev=0496c61dfa5cdd4e5e21df7a35f4403b8748889f#0496c61dfa5cdd4e5e21df7a35f4403b8748889f"
+source = "git+https://github.com/dobbo-ca/av1-rs?rev=c6900387e4e58b7c3831386342437b0dc13082cd#c6900387e4e58b7c3831386342437b0dc13082cd"
 dependencies = [
  "isobmff",
 ]
@@ -44,7 +44,7 @@ checksum = "0e9c71c2167ca323c882b99918929403426e2373ea17242ff5653e0d5e1058be"
 [[package]]
 name = "hevc"
 version = "0.1.0"
-source = "git+https://github.com/dobbo-ca/hevc-rs?rev=f8b8c7289aa520c88fcb8ddf60434fc864d1e4d7#f8b8c7289aa520c88fcb8ddf60434fc864d1e4d7"
+source = "git+https://github.com/dobbo-ca/hevc-rs?rev=a126ae6079c2dee6b09bf434b4eae078d235b53d#a126ae6079c2dee6b09bf434b4eae078d235b53d"
 dependencies = [
  "isobmff",
 ]
@@ -52,7 +52,7 @@ dependencies = [
 [[package]]
 name = "isobmff"
 version = "0.1.0"
-source = "git+https://github.com/dobbo-ca/isobmff-rs?rev=28f0bfe6d298a929f3e0c0ae89dd1b1683a1adc3#28f0bfe6d298a929f3e0c0ae89dd1b1683a1adc3"
+source = "git+https://github.com/dobbo-ca/isobmff-rs?rev=2722b3f79327766a9dad38603db0ac7eeec3b885#2722b3f79327766a9dad38603db0ac7eeec3b885"
 
 [[package]]
 name = "rayon"

@@ -10,9 +10,9 @@ publish = false
 [dependencies]
 # The pipeline crates, pinned by rev. hevc and av1 pin the same isobmff rev, so the tree holds
 # one isobmff copy.
-isobmff = { git = "https://github.com/dobbo-ca/isobmff-rs", rev = "28f0bfe6d298a929f3e0c0ae89dd1b1683a1adc3" }
-hevc = { git = "https://github.com/dobbo-ca/hevc-rs", rev = "f8b8c7289aa520c88fcb8ddf60434fc864d1e4d7" }
-av1 = { git = "https://github.com/dobbo-ca/av1-rs", rev = "0496c61dfa5cdd4e5e21df7a35f4403b8748889f" }
+isobmff = { git = "https://github.com/dobbo-ca/isobmff-rs", rev = "2722b3f79327766a9dad38603db0ac7eeec3b885" }
+hevc = { git = "https://github.com/dobbo-ca/hevc-rs", rev = "a126ae6079c2dee6b09bf434b4eae078d235b53d" }
+av1 = { git = "https://github.com/dobbo-ca/av1-rs", rev = "c6900387e4e58b7c3831386342437b0dc13082cd" }
 yuvscale = { git = "https://github.com/dobbo-ca/yuvscale-rs", rev = "06ed23623b91c7b71d3557f8c15af8a565249d81" }
 
 [features]
