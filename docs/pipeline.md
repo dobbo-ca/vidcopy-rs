@@ -81,12 +81,19 @@ go where isobmff places them: top-level ones between `ftyp` and `moov`, `moov` c
 | Share | `max_alloc` | Notes |
 |---|---|---|
 | demux | 64 MiB | each isobmff read call, its own 64 MiB; single boxes and audio samples read whole at most 1 MiB. What the copy holds throughout is not counted here: the raw boxes and audio entries and `hdlr`s are capped by the 16 MiB `MetadataSize` rule, the audio `sgpd` and `sbgp` copies only by their call's 64 MiB |
-| decode | 256 MiB | hevc, its DPB the only picture queue |
+| decode | 352 MiB | hevc, its DPB the only picture queue |
 | scale | 32 MiB | yuvscale |
 | frames | 128 MiB | vidcopy's buffers: one source picture, the copy picture (8 and 16 bit), the largest sample |
 | encode | 160 MiB | av1, one frame at a time |
 | mux | 32 MiB | isobmff writer, one 2 s fragment (audio included) |
-| total | 672 MiB | the least `max_alloc` a call accepts |
+| total | 768 MiB | the least `max_alloc` a call accepts |
+
+The decode share is for the largest stream of Level 5.1 or 5.2. hevc charges the pictures it
+keeps as references and the output copies that wait for their turn, at most
+`2 * MaxDpbSize` = 12 pictures together (H.265 A.4.2: 6 at the largest picture size). At
+4096x2176 and 10 bits, with the motion and block data, that is 323.0 MiB, plus the coded data of
+one picture and at most 1 MiB of SEI messages for each picture not yet output. A source of
+Level 6 or above that needs more is `LimitExceeded`.
 
 ## Probe
 
@@ -175,9 +182,14 @@ picture.
 
 An SEI NAL unit that is not whole `sei_message()`s followed by exactly the 0x80 trailing byte
 is also `Unsupported(Sei)`: the decoder runs with `strict_sei`, so the copy never drops the
-messages after the fault. A picture hash that no check of the picture could use (a reserved
-`hash_type`, a wrong length, a second value of one type, no picture, past `max_metadata`) is refused
-the same way.
+messages after the fault.
+
+A decoded picture hash (132 in a suffix SEI NAL unit) that cannot be checked is `Unsupported(Sei)`
+too, also from `strict_sei`: two hashes of one `hash_type` with different values on a picture, a
+hash without a picture (before the first slice of a sample, or after an end of sequence), a length
+that is not one value per plane, a `hash_type` above 2, and a hash past the 1 MiB of messages hevc
+keeps per picture. Hashes of different types and exact repeats are dropped as above; a suffix SEI
+in the `hvcC` has no picture and is not read.
 
 The time code goes into the private type only: av1-rs does not write `metadata_type` 5
 (timecode), whose payload is bit-packed.

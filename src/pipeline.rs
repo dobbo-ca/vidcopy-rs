@@ -26,13 +26,13 @@ const MIB: usize = 1 << 20;
 /// The `max_alloc` shares (`docs/pipeline.md`, Budgets): demux, HEVC decode, scaler, vidcopy's
 /// own frame buffers, AV1 encode and the writer.
 const DEMUX: usize = 64 * MIB;
-const DECODE: usize = 256 * MIB;
+const DECODE: usize = 352 * MIB;
 const SCALE: usize = 32 * MIB;
 const FRAMES: usize = 128 * MIB;
 const ENCODE: usize = 160 * MIB;
 const MUX: usize = 32 * MIB;
-/// Every share together: 672 MiB.
-const TOTAL: usize = 672 * MIB;
+/// Every share together: 768 MiB.
+const TOTAL: usize = 768 * MIB;
 
 /// The most bytes of raw metadata boxes a source may have.
 const RAW_CAP: u64 = 16 << 20;
@@ -87,7 +87,7 @@ const WRITER: Error = Error::Malformed("writer");
 ///
 /// A `q` above 100 or an `r` above 2 is `Invalid("params")` before anything is read.
 ///
-/// Memory is bounded by the `max_alloc` shares of `docs/pipeline.md` (672 MiB together; a
+/// Memory is bounded by the `max_alloc` shares of `docs/pipeline.md` (768 MiB together; a
 /// smaller `limits.max_alloc` is `LimitExceeded` before anything is read). Threads: a quarter
 /// of `limits.max_threads` (at least 1) decode and scale, and up to 8 of the rest encode. The
 /// cancel flag is checked before every sample, and more often inside each crate.
@@ -1401,9 +1401,9 @@ mod tests {
     #[test]
     fn budget_edge() {
         assert_eq!(DEMUX + DECODE + SCALE + FRAMES + ENCODE + MUX, TOTAL);
-        assert_eq!(check_budget(672 << 20), Ok(()));
-        assert_eq!(check_budget((672 << 20) - 1), Err(Error::LimitExceeded));
-        assert_eq!(check_budget(671 << 20), Err(Error::LimitExceeded));
+        assert_eq!(check_budget(768 << 20), Ok(()));
+        assert_eq!(check_budget((768 << 20) - 1), Err(Error::LimitExceeded));
+        assert_eq!(check_budget(767 << 20), Err(Error::LimitExceeded));
         assert_eq!(check_budget(usize::MAX), Ok(()));
     }
 
@@ -1793,11 +1793,59 @@ mod tests {
     fn frame_budget() {
         // 4K 10-bit to 1080p: well within 128 MiB.
         assert!(Buffers::new((3840, 2160), (1920, 1080), 10, true, 8 << 20).is_ok());
+        // 4096x2176, the largest picture of HEVC level 5.1, uncapped: 10-bit as it is, 8-bit
+        // through the scaler for a chroma siting change.
+        let big = (4096, 2176);
+        assert!(Buffers::new(big, big, 10, false, 8 << 20).is_ok());
+        assert!(Buffers::new(big, big, 8, true, 8 << 20).is_ok());
         // The largest sample alone over the share.
         assert!(matches!(
             Buffers::new((64, 64), (64, 64), 8, false, 128 << 20),
             Err(Error::LimitExceeded)
         ));
+    }
+
+    /// The scale share at 4096x2176 to the same size, siting 3 (top) to 0 (left): both chroma
+    /// axes change. The need is 4,519,216 bytes: one 16-bit plane of 2048x1088, 20 bytes of
+    /// filter per output column and row, and one row of 48.
+    #[test]
+    fn scale_budget() {
+        let cancel = AtomicBool::new(false);
+        let (w, h) = (4096, 2176);
+        let (d, _) = threads(32);
+        let lim = yuvscale::Limits {
+            max_alloc: SCALE,
+            max_threads: d,
+            pool: Some(yuvscale::ThreadPool::new(d).unwrap()),
+            ..yuvscale::Limits::default()
+        };
+        let spec = yuvscale::Spec {
+            src: (w, h),
+            dst: (w, h),
+            depth: 10,
+            filter: yuvscale::Filter::Lanczos3,
+            chroma: yuvscale::ChromaLoc::Top,
+            dst_chroma: yuvscale::ChromaLoc::Left,
+        };
+        let mut s = yuvscale::Scaler::new(&spec, &lim, &cancel).unwrap();
+        let strides = [w, w / 2, w / 2];
+        let (y, c) = (vec![500u16; w * h], vec![600u16; w * h / 4]);
+        let (mut oy, mut ou) = (vec![0; w * h], vec![0; w * h / 4]);
+        let mut ov = ou.clone();
+        let src = yuvscale::Frame420 {
+            planes: [y.as_slice(), c.as_slice(), c.as_slice()],
+            strides,
+            w,
+            h,
+        };
+        let mut dst = yuvscale::Frame420Mut {
+            planes: [oy.as_mut_slice(), ou.as_mut_slice(), ov.as_mut_slice()],
+            strides,
+            w,
+            h,
+        };
+        s.scale(&mut dst, &src, &lim, &cancel).unwrap();
+        assert!(oy == y && ou == c && ov == c);
     }
 
     /// A fragmented file of 40 samples 20 ticks apart at `ts` 600, in four fragments, made with

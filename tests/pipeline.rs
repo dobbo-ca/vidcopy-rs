@@ -499,6 +499,143 @@ fn malformed_sei_refused() {
     assert_eq!(r.err(), Some(Error::Unsupported(Unsupported::Sei)));
 }
 
+const SEI: Option<Error> = Some(Error::Unsupported(Unsupported::Sei));
+
+/// A suffix SEI NAL unit (type 40) with one message, after its 4-byte length.
+fn suffix_sei(kind: u8, payload: &[u8]) -> Vec<u8> {
+    let mut nal = vec![40 << 1, 1, kind];
+    nal.resize(nal.len() + payload.len() / 255, 0xFF);
+    nal.push((payload.len() % 255) as u8);
+    nal.extend(payload);
+    nal.push(0x80);
+    [&(nal.len() as u32).to_be_bytes()[..], &nal].concat()
+}
+
+/// A decoded picture hash SEI: `hash_type` (0 MD5, 1 CRC, 2 checksum), then `n` bytes of `v`.
+/// Three planes take 6 bytes of CRC or 12 of checksum.
+fn hash(hash_type: u8, n: usize, v: u8) -> Vec<u8> {
+    suffix_sei(132, &[&[hash_type][..], &vec![v; n]].concat())
+}
+
+/// The error of a copy of `unspec.mov` (3 pictures, each with the MD5 hash x265 writes) after
+/// `edit` of sample `k`. The samples go into a new `mdat` at the end of the file.
+fn edited(k: usize, edit: impl Fn(&mut Vec<u8>)) -> Option<Error> {
+    let mut f = fixture("unspec.mov");
+    let cancel = AtomicBool::new(false);
+    let lim = isobmff::Limits::default();
+    let movie = isobmff::parse_movie(&f, &lim, &cancel).unwrap();
+    let mut samples: Vec<Vec<u8>> = movie
+        .video_track()
+        .unwrap()
+        .samples(Cursor::new(&f), &lim, &cancel)
+        .map(|s| bytes(&f, s.unwrap().range).to_vec())
+        .collect();
+    edit(&mut samples[k]);
+
+    // The payloads of `stsz` (version and flags, sample_size 0, 3 samples, their sizes) and
+    // `stco` (version and flags, 1 chunk, its offset). `moov` is after the media data.
+    let payload = |kind: &[u8; 4]| f.windows(4).rposition(|w| w == kind).unwrap() + 4;
+    let (stsz, stco) = (payload(b"stsz"), payload(b"stco"));
+    assert_eq!(f[stsz + 4..stsz + 12], [0, 0, 0, 0, 0, 0, 0, 3]);
+    assert_eq!(f[stco + 4..stco + 8], [0, 0, 0, 1]);
+    for (i, s) in samples.iter().enumerate() {
+        let at = stsz + 12 + 4 * i;
+        f[at..at + 4].copy_from_slice(&(s.len() as u32).to_be_bytes());
+    }
+    let data = samples.concat();
+    let start = f.len() as u32 + 8;
+    f[stco + 8..stco + 12].copy_from_slice(&start.to_be_bytes());
+    f.extend((data.len() as u32 + 8).to_be_bytes());
+    f.extend(b"mdat");
+    f.extend(data);
+    copy(&f, &cap360()).err()
+}
+
+/// [`edited`] with `nals` after the second picture.
+fn appended(nals: &[Vec<u8>]) -> Option<Error> {
+    edited(1, |s| s.extend(nals.concat()))
+}
+
+#[test]
+fn hashes_that_can_be_checked_copy() {
+    let _g = serial();
+    // Next to the MD5: the two other types, and an exact repeat.
+    let crc = hash(1, 6, 7);
+    assert_eq!(appended(&[crc.clone(), hash(2, 12, 7), crc]), None);
+}
+
+#[test]
+fn two_hash_values_of_one_type_refused() {
+    let _g = serial();
+    assert_eq!(appended(&[hash(1, 6, 7), hash(1, 6, 7)]), None);
+    assert_eq!(appended(&[hash(1, 6, 7), hash(1, 6, 8)]), SEI);
+}
+
+#[test]
+fn hash_without_a_picture_refused() {
+    let _g = serial();
+    let crc = hash(1, 6, 7);
+    // Before the first slice of a sample; after its picture it copies.
+    assert_eq!(appended(std::slice::from_ref(&crc)), None);
+    assert_eq!(edited(1, |s| *s = [&crc[..], s.as_slice()].concat()), SEI);
+    // After an end of sequence NAL unit (type 36) on the last sample; before it, it copies.
+    let eos = [0u8, 0, 0, 2, 36 << 1, 1];
+    assert_eq!(edited(2, |s| s.extend([&crc[..], &eos].concat())), None);
+    assert_eq!(edited(2, |s| s.extend([&eos[..], &crc].concat())), SEI);
+}
+
+#[test]
+fn hash_of_a_wrong_length_refused() {
+    let _g = serial();
+    assert_eq!(appended(&[hash(1, 6, 7)]), None);
+    // Part of a value, and one value for three planes.
+    assert_eq!(appended(&[hash(1, 5, 7)]), SEI);
+    assert_eq!(appended(&[hash(1, 2, 7)]), SEI);
+}
+
+#[test]
+fn reserved_hash_type_refused() {
+    let _g = serial();
+    assert_eq!(appended(&[hash(2, 12, 7)]), None);
+    assert_eq!(appended(&[hash(3, 12, 7)]), SEI);
+}
+
+#[test]
+fn hash_past_the_metadata_cap_refused() {
+    let _g = serial();
+    // hevc keeps 1 MiB of messages per picture, each its payload and its struct: the MD5 (49
+    // bytes), the filler (type 3) and the CRC (7 bytes) fill it, or pass it by one byte.
+    let filler = (1 << 20) - 3 * size_of::<hevc::SeiMessage>() - 49 - 7;
+    let with = |n: usize| appended(&[suffix_sei(3, &vec![0xFF; n]), hash(1, 6, 7)]);
+    assert_eq!(with(filler), None);
+    assert_eq!(with(filler + 1), SEI);
+}
+
+#[test]
+fn hash_in_the_hvcc_copies() {
+    let _g = serial();
+    let mut f = fixture("unspec.mov");
+    let (hvcc, _) = entry_child(&f, b"hvcC");
+    let end = hvcc + u32::from_be_bytes([f[hvcc], f[hvcc + 1], f[hvcc + 2], f[hvcc + 3]]) as usize;
+    // One more array at the end of the record: its type, one NAL unit, the 2-byte length.
+    let sei = hash(1, 6, 7);
+    let array = [&[0x80 | 40, 0, 1][..], &sei[2..]].concat();
+    // numOfArrays, then the sizes of the box and its parents. `moov` is after the media data, so
+    // no chunk moves.
+    f[hvcc + 8 + 22] += 1;
+    let mut at = hvcc + 8;
+    for kind in [
+        b"hvcC", b"hvc1", b"stsd", b"stbl", b"minf", b"mdia", b"trak", b"moov",
+    ] {
+        at = f[..at].windows(4).rposition(|w| w == kind).unwrap();
+        let size = u32::from_be_bytes([f[at - 4], f[at - 3], f[at - 2], f[at - 1]]);
+        let size = size + array.len() as u32;
+        f[at - 4..at].copy_from_slice(&size.to_be_bytes());
+    }
+    f.splice(end..end, array);
+    assert_eq!(copy(&f, &cap360()).err(), None);
+}
+
 /// The whole extent of the first `kind` child of the video sample entry of `file`, and the
 /// entry's.
 fn entry_child(file: &[u8], kind: &[u8; 4]) -> (usize, usize) {
@@ -860,4 +997,80 @@ fn peak_heap_does_not_grow_with_length() {
     assert!(p8.abs_diff(p2) * 10 <= p2, "2 s {p2} B, 8 s {p8} B");
     // 240 kept frames at 30 fps from the first: cuts at 2, 4 and 6 s.
     assert_eq!(fragments(&file), 4);
+}
+
+/// One frame of 4096x2176 at 10 bits fits the 160 MiB encode share of `docs/pipeline.md` with
+/// the most threads the pipeline gives. The chroma follows the luma with a sign that differs
+/// between neighbour 8x8 blocks, and one chroma-from-luma block has one sign, so the encoder
+/// splits down to 8x8 and keeps the most block records. The peak heap shows that it did: with
+/// 16x16 blocks it is about 123 MiB, with 8x8 about 146 MiB.
+#[test]
+fn encode_share_at_4096x2176() {
+    let _g = serial();
+    let (w, h) = (4096usize, 2176usize);
+    let (cw, ch) = (w / 2, h / 2);
+    let mut x = 0x9e37_79b9_7f4a_7c15_u64;
+    let noise: Vec<u16> = (0..cw * ch)
+        .map(|_| {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            352 + (x % 320) as u16
+        })
+        .collect();
+    let luma: Vec<u16> = (0..w * h)
+        .map(|i| noise[i / w / 2 * cw + i % w / 2])
+        .collect();
+    let chroma = |odd: fn(usize, usize) -> bool| -> Vec<u16> {
+        noise
+            .iter()
+            .enumerate()
+            .map(|(i, &n)| {
+                if odd(i % cw / 4, i / cw / 4) {
+                    1024 - n
+                } else {
+                    n
+                }
+            })
+            .collect()
+    };
+    let u = chroma(|x, y| (x + y) & 1 == 1);
+    let v = chroma(|x, _| x & 1 == 1);
+    let img = av1::Image {
+        width: 4096,
+        height: 2176,
+        bit_depth: 10,
+        layout: av1::Layout::Yuv420,
+        planes: [&luma, &u, &v],
+        strides: [w, cw, cw],
+        color: av1::ColorInfo {
+            color_primaries: 1,
+            transfer_characteristics: 1,
+            matrix_coefficients: 1,
+            color_range: false,
+            chroma_sample_position: 1,
+        },
+    };
+    let opts = av1::EncodeOptions {
+        quality: 85,
+        speed: av1::Speed::Default,
+        still_picture: false,
+        video: Some(av1::VideoTiming {
+            timescale: 600,
+            min_gap: Some(20),
+            max_frames_per_second: 30,
+        }),
+    };
+    let lim = av1::Limits {
+        max_alloc: 160 << 20,
+        max_threads: 8,
+        ..av1::Limits::default()
+    };
+    let base = CURRENT.load(Ordering::Relaxed);
+    PEAK.store(base, Ordering::Relaxed);
+    let r = av1::encode_with_metadata(&img, &opts, &[], &lim, &AtomicBool::new(false));
+    let peak = PEAK.load(Ordering::Relaxed).saturating_sub(base);
+    let bytes = r.unwrap().sample().len();
+    eprintln!("4096x2176 encode: peak heap {peak} B, sample {bytes} B");
+    assert!((136 << 20..=160 << 20).contains(&peak), "peak {peak} B");
 }

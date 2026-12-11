@@ -75,9 +75,18 @@ primaries, transfer or matrix set to 9 is `Colour`, its width or height 2 larger
 compatibility flag 3 set, `general_profile_idc` 1, or the intra constraint flag clear (the SPS
 unchanged) is `SampleEntryBox`; the `m4a_full.mp4` `nclx` `colr` with the full-range bit
 set is `Colour`.
+Suffix picture hash SEIs added to `unspec.mov` (`hash_*`, `hashes_*`, `two_hash_*`,
+`reserved_hash_*`) are `Sei` for each rule of [pipeline.md](pipeline.md), and the same stream
+without the defect copies: two CRC values on one picture, a CRC before the first slice or after an
+end of sequence, a CRC of 5 or 2 bytes, `hash_type` 3, and a CRC one byte past the 1 MiB of kept
+messages. Hashes of all three types with a repeat, and a hash in the `hvcC`, copy.
 Cancel set when the copy seeks to the third video sample of `m4_full.mp4` is `Cancelled`. The peak heap of the `m4.mov` and `m4_8s.mov`
 copies (body to a buffer reserved up front) is within 10%, and the 8 s copy has 4 fragments.
-The negative fixtures give their codes, and a `max_alloc` below 672 MiB is `LimitExceeded`
+One 4096x2176 10-bit frame of noise, whose chroma makes the encoder split down to 8x8 blocks,
+encodes at the default speed with 8 threads inside the 160 MiB encode share; its peak heap is at
+least 136 MiB (16x16 blocks give about 123 MiB), so the test has the block records
+that make the peak.
+The negative fixtures give their codes, and a `max_alloc` below 768 MiB is `LimitExceeded`
 with nothing written. For `m4.mov` and `m4a.mov` (and the `_full` pair)
 every frame's `base_q_idx` (read from the frame header, which av1 does not expose) must be one
 of the five ladder steps at `q` 85 (av1's map `255 - 210 * q / 85`: 45, 83, 120, 157, 194), and
@@ -132,7 +141,7 @@ information only: no score fails the job, only a measurement that cannot run.
 | `table` | `src/sei.rs` | dropped types give nothing; 5, 136, 147, 148 as private type 6 bytes; CLL byte for byte; T.35, frame packing and other types are `Sei`; the Dolby Vision T.35 prefix is `DolbyVision`; wrong CLL and MDCV sizes |
 | `persisting_state_and_order` | `src/sei.rs` | MDCV, CLL, private order; a CLL on a dropped picture is carried on the next kept one and its UDU is not; an error leaves the state unchanged |
 | `isobmff_mapping`, `hevc_mapping`, `av1_mapping`, `yuvscale_mapping` | `src/error.rs` | the error tables of [pipeline.md](pipeline.md); every audio sample table isobmff refuses, and a `traf` `sgpd` or `sbgp`, is `SampleTable` |
-| `budget_edge`, `thread_split` | `src/pipeline.rs` | the shares sum to 672 MiB, one byte less is `LimitExceeded`; the decode and encode thread split from 0 to 64 threads |
+| `budget_edge`, `thread_split` | `src/pipeline.rs` | the shares sum to 768 MiB, one byte less is `LimitExceeded`; the decode and encode thread split from 0 to 64 threads |
 | `params_range` | `src/pipeline.rs` | `q` 101 and `r` 3 are `Invalid("params")`; `q` 100 with `r` 2 passes the check |
 | `colr_against_vui` | `src/pipeline.rs` | an `nclx` or `nclc` `colr` equal to the VUI passes, one code off fails; the `nclx` range bit must equal `video_full_range_flag`, `nclc` has none; no `colr` passes |
 | `colour_allow_list` | `src/pipeline.rs` | every H.273 value of each field (the other two at 1) against the allowed sets; BT.601 625 and 525, 2/2/2, HDR10 and HLG pass; BT.470 M, SMPTE 240M, linear and ICtCp fail |
@@ -142,7 +151,8 @@ information only: no score fails the job, only a measurement that cannot run.
 | `tkhd_and_clap_scaling` | `src/pipeline.rs` | 16.16 sizes scaled half up; `clap` scaled exactly and reduced; overflow is `ApertureBox` |
 | `fragment_cuts` | `src/pipeline.rs` | cuts every 2 s counted from the first kept `pts`, a negative one included; an audio decode time before a video `pts` across timescales, equal is not before |
 | `meta_iloc_file_offsets` | `src/pipeline.rs` | a top-level `meta` whose `iloc` (version 1) has an extent of construction method 0 is `Container`; method 1, and a top-level `udta`, pass the raw-box rules (the 40-sample test file appended with the box) |
-| `frame_budget` | `src/pipeline.rs` | 4K 10-bit to 1080p fits the frame share; a sample alone over it is `LimitExceeded` |
+| `frame_budget` | `src/pipeline.rs` | 4K 10-bit to 1080p and 4096x2176 to the same size (10-bit not scaled, 8-bit scaled) fit the frame share with an 8 MiB sample; a sample alone over it is `LimitExceeded` |
+| `scale_budget` | `src/pipeline.rs` | 4096x2176 10-bit to the same size with the chroma siting changed on both axes fits the scale share (it needs 4,519,216 bytes); flat planes stay flat |
 | `shared_interleave` | `src/pipeline.rs` | two walks and sample reads on one shared reader match separate readers (a 40-sample fragmented file from the isobmff writer) |
 | `timeline_matches_plan` | `src/pipeline.rs` | the walk C keep or drop timeline equals `rate::plan` |
 | `output_order_by_decode_number` | `src/pipeline.rs` | two samples at the same presentation time come in decode order with their decode numbers; pictures tagged in that order pair, the pair swapped is `Timing("timing: output order")` |

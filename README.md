@@ -31,8 +31,8 @@ The rules are specified in [docs/rate.md](docs/rate.md), [docs/cap.md](docs/cap.
 All rate and timing arithmetic is exact integer arithmetic in `i128`; there are no floats. No
 call panics: every failure is an `Error` with a code and no file data.
 
-Budgets: one copy needs `Limits::max_alloc` of at least 672 MiB, split as demux 64, HEVC decode
-256, scale 32, frame buffers 128, AV1 encode 160 and mux 32 MiB; a smaller value is
+Budgets: one copy needs `Limits::max_alloc` of at least 768 MiB, split as demux 64, HEVC decode
+352, scale 32, frame buffers 128, AV1 encode 160 and mux 32 MiB; a smaller value is
 `LimitExceeded` before anything is read. The peak does not grow with the length of the source
 (the pipeline tests compare a 2 s and an 8 s copy). A quarter of `max_threads` (at least 1)
 decode and scale, up to 8 of the rest encode.
