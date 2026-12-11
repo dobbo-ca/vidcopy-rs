@@ -1385,42 +1385,6 @@ mod tests {
         assert_eq!(check_short_side(100, 15), size);
         assert_eq!(check_short_side(4096, 2162), size);
     }
-
-    #[test]
-    fn colour_sets() {
-        let mut v = hevc::Vui {
-            aspect_ratio_idc: 0,
-            aspect_ratio: None,
-            video_format: 5,
-            video_full_range: false,
-            colour_primaries: 1,
-            transfer_characteristics: 1,
-            matrix_coeffs: 1,
-            chroma_sample_loc_type_top: 0,
-            chroma_sample_loc_type_bottom: 0,
-            default_display_window: None,
-        };
-        assert!(colour_allowed(&v));
-        for t in [1, 13, 14, 15, 18] {
-            v.transfer_characteristics = t;
-            assert!(colour_allowed(&v), "{t}");
-        }
-        // PQ and unspecified.
-        for t in [2, 16] {
-            v.transfer_characteristics = t;
-            assert!(!colour_allowed(&v), "{t}");
-        }
-        v.transfer_characteristics = 18;
-        v.colour_primaries = 9;
-        v.matrix_coeffs = 9;
-        assert!(colour_allowed(&v));
-        v.matrix_coeffs = 2;
-        assert!(!colour_allowed(&v));
-        v.matrix_coeffs = 9;
-        v.colour_primaries = 12;
-        assert!(!colour_allowed(&v));
-    }
-
     #[test]
     fn colr_against_vui() {
         use isobmff::Colr;

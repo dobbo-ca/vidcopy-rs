@@ -133,7 +133,6 @@ information only: no score fails the job, only a measurement that cannot run.
 | `isobmff_mapping`, `hevc_mapping`, `av1_mapping`, `yuvscale_mapping` | `src/error.rs` | the error tables of [pipeline.md](pipeline.md); every audio sample table isobmff refuses, and a `traf` `sgpd` or `sbgp`, is `SampleTable` |
 | `budget_edge`, `thread_split` | `src/pipeline.rs` | the shares sum to 672 MiB, one byte less is `LimitExceeded`; the decode and encode thread split from 0 to 64 threads |
 | `params_range` | `src/pipeline.rs` | `q` 101 and `r` 3 are `Invalid("params")`; `q` 100 with `r` 2 passes the check |
-| `colour_sets` | `src/pipeline.rs` | the allowed primaries, transfer and matrix codes; one outside each set is `Colour` |
 | `colr_against_vui` | `src/pipeline.rs` | an `nclx` or `nclc` `colr` equal to the VUI passes, one code off fails; the `nclx` range bit must equal `video_full_range_flag`, `nclc` has none; no `colr` passes |
 | `colour_allow_list` | `src/pipeline.rs` | every H.273 value of each field (the other two at 1) against the allowed sets; BT.601 625 and 525, 2/2/2, HDR10 and HLG pass; BT.470 M, SMPTE 240M, linear and ICtCp fail |
 | `hdr_boxes_against_sei` | `src/pipeline.rs` | `box_payload` after an 8-byte and a 16-byte (`largesize`) header and of a short box; MDCV and CLL SEI equal to the boxes pass, either one byte off is `Colour`, no box accepts any value |
