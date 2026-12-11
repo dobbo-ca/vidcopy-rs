@@ -34,6 +34,31 @@ pub struct Level {
     pub max_display_rate: u64,
 }
 
+impl Level {
+    /// The Main-tier numbers of AV1 `seq_level_idx` (`(major - 2) * 4 + minor`), from the
+    /// spec's Annex A.3 table (as in libaom `av1_level_defs`): 2.0, 2.1, 3.0, 3.1, 4.0, 4.1, 5.0
+    /// and 5.1. Any other index, a higher level or one the spec leaves undefined, is
+    /// `Unsupported(LevelLimit)`: 5.1 is the highest level a copy may use.
+    pub fn av1(seq_level_idx: u8) -> Result<Self, Error> {
+        let (cap_kbps, main_cr, max_display_rate) = match seq_level_idx {
+            0 => (1500, 2, 4_423_680),
+            1 => (3000, 2, 8_363_520),
+            4 => (6000, 2, 19_975_680),
+            5 => (10_000, 2, 31_950_720),
+            8 => (12_000, 4, 70_778_880),
+            9 => (20_000, 4, 141_557_760),
+            12 => (30_000, 6, 267_386_880),
+            13 => (40_000, 8, 534_773_760),
+            _ => return Err(Error::Unsupported(Unsupported::LevelLimit)),
+        };
+        Ok(Self {
+            cap_kbps,
+            main_cr,
+            max_display_rate,
+        })
+    }
+}
+
 /// The size of one encoded frame.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Encoded {
@@ -197,6 +222,44 @@ mod tests {
             sample_bytes,
             frame_obu_bytes,
         })
+    }
+
+    #[test]
+    fn av1_levels() {
+        // The design's table: 2.1 for M4, 3.0 at 640x360 60, 4.0/4.1 at 1080p30/60, 5.0/5.1.
+        assert_eq!(Level::av1(1), Ok(L21));
+        let rows = [
+            (0, 1500, 2, 4_423_680),
+            (4, 6000, 2, 19_975_680),
+            (5, 10_000, 2, 31_950_720),
+            (8, 12_000, 4, 70_778_880),
+            (9, 20_000, 4, 141_557_760),
+            (12, 30_000, 6, 267_386_880),
+            (13, 40_000, 8, 534_773_760),
+        ];
+        for (idx, cap_kbps, main_cr, max_display_rate) in rows {
+            let want = Level {
+                cap_kbps,
+                main_cr,
+                max_display_rate,
+            };
+            assert_eq!(Level::av1(idx), Ok(want), "{idx}");
+        }
+        // Reserved indices (2.2, 2.3, 3.2, 3.3, 4.2, 4.3), 5.2 and above, and 31 (no level).
+        for idx in [2, 3, 6, 7, 10, 11, 14, 15, 16, 19, 23, 31] {
+            assert_eq!(
+                Level::av1(idx),
+                Err(Error::Unsupported(Unsupported::LevelLimit)),
+                "{idx}"
+            );
+        }
+        // The display rates fit their rows: 640x360 at 30 and 60, 1080p at 60, 120 and 240.
+        assert!(230_400 * 30 <= Level::av1(1).unwrap().max_display_rate);
+        assert!(230_400 * 60 > Level::av1(1).unwrap().max_display_rate);
+        assert!(230_400 * 60 <= Level::av1(4).unwrap().max_display_rate);
+        assert!(2_073_600 * 60 <= Level::av1(9).unwrap().max_display_rate);
+        assert!(2_073_600 * 120 <= Level::av1(12).unwrap().max_display_rate);
+        assert!(2_073_600 * 240 <= Level::av1(13).unwrap().max_display_rate);
     }
 
     #[test]

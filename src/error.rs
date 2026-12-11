@@ -8,6 +8,15 @@ pub enum Error {
     /// A bad argument: a short side below 2, a short-side cap outside `16..=1080`, a chroma siting
     /// outside H.273's `0..=5`, or a target size above the source's.
     Invalid(&'static str),
+    /// A [`Limits`](crate::Limits) field would be passed, or the allocator refused.
+    LimitExceeded,
+    /// The cancel flag was set.
+    Cancelled,
+    /// The reader or the body writer failed; the kind of its error.
+    Io(std::io::ErrorKind),
+    /// The source breaks its format, or a crate rejected what vidcopy gave it (a bug). The
+    /// detail is a static token of the crate that found it, or vidcopy's own.
+    Malformed(&'static str),
 }
 
 /// The unsupported-source codes.
@@ -17,13 +26,48 @@ pub enum Unsupported {
     /// `i64`, presentation order more than 16 frames deeper than decode order, an end of the
     /// source before the last presentation time, or no edit list and an end at or before 0.
     /// The detail is `"timing"`, or for the byte-cap guards (`docs/cap.md`) `"timing: window
-    /// over 301 frames"` and `"timing: pts not increasing"`.
+    /// over 301 frames"` and `"timing: pts not increasing"`; isobmff's own `"timing..."` details
+    /// pass through.
     Timing(&'static str),
     /// No video track, or a video track with no samples.
     VideoTrackCount,
     /// An AV1 copy frame fits neither the level's bitrate cap nor its compressed-size bound at
     /// any step of the quality ladder (`docs/cap.md`).
     RateCap,
+    /// An SEI message the copy does not carry (`docs/pipeline.md`).
+    Sei,
+    /// No VUI, colour codes outside the allowed sets, or codes that change between pictures.
+    Colour,
+    /// Not 4:2:0, or a luma or chroma depth other than 8 and 10.
+    ChromaOrDepth,
+    /// The copy needs an AV1 level above 5.1.
+    LevelLimit,
+    /// A short side outside `16..=2160`.
+    Size,
+    /// A container feature the copy does not carry.
+    Container,
+    /// A box whose meaning depends on its file position (`emsg`, `prft`).
+    PositionalBox,
+    /// More than 16 MiB of raw metadata boxes.
+    MetadataSize,
+    /// A sample entry child outside the allow-list.
+    SampleEntryBox,
+    /// A `clap`, `tapt` or aperture that cannot be scaled.
+    ApertureBox,
+    /// A track other than one video track and audio tracks.
+    TrackType,
+    /// An audio sample entry other than a plain `mp4a`.
+    AudioCodec,
+    /// A sample table box the copy does not carry (`sdtp`, `padb`, `saiz` and the like).
+    SampleTable,
+    /// An edit list shape the copy does not carry.
+    EditList,
+    /// An edit with a rate other than 1.
+    EditListRate,
+    /// A Dolby Vision source.
+    DolbyVision,
+    /// A video codec, profile or coding tool the decoder does not handle.
+    Codec,
 }
 
 impl fmt::Display for Error {
@@ -31,8 +75,245 @@ impl fmt::Display for Error {
         match self {
             Self::Unsupported(code) => write!(f, "vidcopy: unsupported: {code:?}"),
             Self::Invalid(why) => write!(f, "vidcopy: invalid argument: {why}"),
+            Self::LimitExceeded => f.write_str("vidcopy: limit exceeded"),
+            Self::Cancelled => f.write_str("vidcopy: cancelled"),
+            Self::Io(kind) => write!(f, "vidcopy: i/o error: {kind}"),
+            Self::Malformed(what) => write!(f, "vidcopy: malformed: {what}"),
         }
     }
 }
 
 impl std::error::Error for Error {}
+
+const fn unsupported(code: Unsupported) -> Error {
+    Error::Unsupported(code)
+}
+
+impl From<isobmff::Error> for Error {
+    /// `Unsupported` by its detail (an `EditListRate` source is caught from the edits before
+    /// isobmff sees it); the other non-movie errors are `Container`.
+    fn from(e: isobmff::Error) -> Self {
+        use isobmff::Error as E;
+        match e {
+            E::Unsupported(what) => match what {
+                "edit list" => unsupported(Unsupported::EditList),
+                "tapt" => unsupported(Unsupported::ApertureBox),
+                "sample entry" | "sample entries" | "mp4a version" | "wave" => {
+                    unsupported(Unsupported::AudioCodec)
+                }
+                "sdtp"
+                | "padb"
+                | "stdp"
+                | "subs"
+                | "stps"
+                | "stsh"
+                | "saiz"
+                | "saio"
+                | "fragment sample groups"
+                | "group index" => unsupported(Unsupported::SampleTable),
+                _ if what.starts_with("timing") => unsupported(Unsupported::Timing(what)),
+                _ => unsupported(Unsupported::Container),
+            },
+            E::UnknownFormat | E::NoMeta | E::NoMoov | E::NoSuchItem(_) => {
+                unsupported(Unsupported::Container)
+            }
+            E::LimitExceeded(_) | E::OutOfMemory => Self::LimitExceeded,
+            E::Truncated => Self::Malformed("truncated"),
+            E::Malformed(what) => Self::Malformed(what),
+            E::Cancelled => Self::Cancelled,
+            E::Io(kind) => Self::Io(kind),
+        }
+    }
+}
+
+impl From<hevc::Error> for Error {
+    fn from(e: hevc::Error) -> Self {
+        use hevc::Error as E;
+        match e {
+            E::Unsupported("chroma format" | "chroma_format_idc 2 or 3") => {
+                unsupported(Unsupported::ChromaOrDepth)
+            }
+            E::Unsupported(what) if what.starts_with("bit depth") => {
+                unsupported(Unsupported::ChromaOrDepth)
+            }
+            E::Unsupported(_) => unsupported(Unsupported::Codec),
+            E::WidthLimit
+            | E::HeightLimit
+            | E::PixelLimit
+            | E::PictureLimit
+            | E::AllocLimit
+            | E::OutOfMemory => Self::LimitExceeded,
+            E::Cancelled => Self::Cancelled,
+            E::InvalidData(what) => Self::Malformed(what),
+            E::InterSlice => Self::Malformed("inter slice"),
+            E::NoPicture => Self::Malformed("no picture"),
+            // `hevc::Error` is non-exhaustive.
+            _ => Self::Malformed("hevc"),
+        }
+    }
+}
+
+impl From<av1::Error> for Error {
+    /// vidcopy only encodes, so every error other than a level, a limit or the cancel flag is
+    /// a bug: `Malformed`.
+    fn from(e: av1::Error) -> Self {
+        use av1::Error as E;
+        match e {
+            E::LevelLimit => unsupported(Unsupported::LevelLimit),
+            E::AllocLimit | E::OutOfMemory | E::WidthLimit | E::HeightLimit | E::PixelLimit => {
+                Self::LimitExceeded
+            }
+            E::Cancelled => Self::Cancelled,
+            E::MetadataLimit => Self::Malformed("av1 metadata limit"),
+            E::InvalidInput(what)
+            | E::Invalid(what)
+            | E::Unsupported(what)
+            | E::Container(what) => Self::Malformed(what),
+            E::Truncated => Self::Malformed("truncated"),
+            E::InterFrame => Self::Malformed("inter frame"),
+        }
+    }
+}
+
+impl From<yuvscale::Error> for Error {
+    fn from(e: yuvscale::Error) -> Self {
+        use yuvscale::Error as E;
+        match e {
+            E::Invalid(what) => Self::Malformed(what),
+            E::Upscale => Self::Malformed("upscale"),
+            E::PixelLimit { .. } | E::AllocLimit { .. } | E::OutOfMemory => Self::LimitExceeded,
+            E::Cancelled => Self::Cancelled,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::ErrorKind;
+
+    fn code(c: Unsupported) -> Error {
+        Error::Unsupported(c)
+    }
+
+    #[test]
+    fn isobmff_mapping() {
+        use isobmff::Error as E;
+        let cases = [
+            (E::Unsupported("edit list"), code(Unsupported::EditList)),
+            (E::Unsupported("tapt"), code(Unsupported::ApertureBox)),
+            (
+                E::Unsupported("sample entry"),
+                code(Unsupported::AudioCodec),
+            ),
+            (
+                E::Unsupported("sample entries"),
+                code(Unsupported::AudioCodec),
+            ),
+            (
+                E::Unsupported("mp4a version"),
+                code(Unsupported::AudioCodec),
+            ),
+            (E::Unsupported("wave"), code(Unsupported::AudioCodec)),
+            (E::Unsupported("sdtp"), code(Unsupported::SampleTable)),
+            (E::Unsupported("saio"), code(Unsupported::SampleTable)),
+            (
+                E::Unsupported("fragment sample groups"),
+                code(Unsupported::SampleTable),
+            ),
+            (
+                E::Unsupported("timing"),
+                code(Unsupported::Timing("timing")),
+            ),
+            (
+                E::Unsupported("timing: empty edit with media_time"),
+                code(Unsupported::Timing("timing: empty edit with media_time")),
+            ),
+            (E::Unsupported("cmov"), code(Unsupported::Container)),
+            (E::Unsupported("handler"), code(Unsupported::Container)),
+            (E::NoMoov, code(Unsupported::Container)),
+            (
+                E::LimitExceeded(isobmff::Limit::Alloc),
+                Error::LimitExceeded,
+            ),
+            (E::OutOfMemory, Error::LimitExceeded),
+            (E::Truncated, Error::Malformed("truncated")),
+            (E::Malformed("stts"), Error::Malformed("stts")),
+            (E::Cancelled, Error::Cancelled),
+            (
+                E::Io(ErrorKind::PermissionDenied),
+                Error::Io(ErrorKind::PermissionDenied),
+            ),
+        ];
+        for (from, to) in cases {
+            assert_eq!(Error::from(from.clone()), to, "{from:?}");
+        }
+    }
+
+    #[test]
+    fn hevc_mapping() {
+        use hevc::Error as E;
+        let cases = [
+            (
+                E::Unsupported("chroma format"),
+                code(Unsupported::ChromaOrDepth),
+            ),
+            (
+                E::Unsupported("chroma_format_idc 2 or 3"),
+                code(Unsupported::ChromaOrDepth),
+            ),
+            (
+                E::Unsupported("bit depth over 12"),
+                code(Unsupported::ChromaOrDepth),
+            ),
+            (
+                E::Unsupported("sps range extension tool"),
+                code(Unsupported::Codec),
+            ),
+            (
+                E::Unsupported("chroma_qp_offset_list"),
+                code(Unsupported::Codec),
+            ),
+            (E::AllocLimit, Error::LimitExceeded),
+            (E::PictureLimit, Error::LimitExceeded),
+            (E::OutOfMemory, Error::LimitExceeded),
+            (E::Cancelled, Error::Cancelled),
+            (E::InvalidData("slice"), Error::Malformed("slice")),
+            (E::InterSlice, Error::Malformed("inter slice")),
+        ];
+        for (from, to) in cases {
+            assert_eq!(Error::from(from.clone()), to, "{from:?}");
+        }
+    }
+
+    #[test]
+    fn av1_mapping() {
+        use av1::Error as E;
+        let cases = [
+            (E::LevelLimit, code(Unsupported::LevelLimit)),
+            (E::AllocLimit, Error::LimitExceeded),
+            (E::PixelLimit, Error::LimitExceeded),
+            (E::Cancelled, Error::Cancelled),
+            (E::InvalidInput("plane"), Error::Malformed("plane")),
+            (E::MetadataLimit, Error::Malformed("av1 metadata limit")),
+        ];
+        for (from, to) in cases {
+            assert_eq!(Error::from(from), to, "{from:?}");
+        }
+    }
+
+    #[test]
+    fn yuvscale_mapping() {
+        use yuvscale::Error as E;
+        let cases = [
+            (E::Invalid("stride"), Error::Malformed("stride")),
+            (E::Upscale, Error::Malformed("upscale")),
+            (E::AllocLimit { got: 2, max: 1 }, Error::LimitExceeded),
+            (E::PixelLimit { got: 2, max: 1 }, Error::LimitExceeded),
+            (E::Cancelled, Error::Cancelled),
+        ];
+        for (from, to) in cases {
+            assert_eq!(Error::from(from), to, "{from:?}");
+        }
+    }
+}

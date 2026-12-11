@@ -1,8 +1,12 @@
 # CI image: every check runs inside this Dockerfile, so CI and a local `docker buildx build` run the
-# same steps. The crate has no dependencies, so nothing is fetched; CARGO_NET_OFFLINE keeps it so.
+# same steps. The pipeline crates are git dependencies pinned by rev in public GitHub repos (rayon
+# comes from crates.io through yuvscale). They are fetched in their own layer from the manifest and
+# lockfile alone, so only a change to those fetches again; every later step runs offline.
 FROM rust:1.99.1-bookworm AS toolchain
 RUN rustup component add rustfmt clippy
 WORKDIR /src
+COPY Cargo.toml Cargo.lock ./
+RUN mkdir src && touch src/lib.rs && cargo fetch --locked && rm -rf src
 ENV CARGO_NET_OFFLINE=true
 
 FROM toolchain AS src
