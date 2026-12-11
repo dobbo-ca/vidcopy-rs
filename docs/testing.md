@@ -49,8 +49,8 @@ tests run one at a time (a counting global allocator measures the peak heap). Th
 structural (vidgate-rs is the real gate): the copy parses back with isobmff, fragmented, with as
 many tracks as the source and one `av01` track; its sample count is the kept count of
 `rate::plan` over the source; `dts[i] - dts[0]` equals the kept `pts[i] - pts[0]`, `cto` 0,
-every sample sync with the flags `0x0240_0000` (`sample_is_depended_on` 1); `seq_level_idx` 1; every sample starts with the same sequence header and
-decodes with av1 to one 640x360 key frame; the user data unregistered SEI is present as private
+every sample sync with the flags `0x0240_0000` (`sample_is_depended_on` 1); `seq_level_idx` 1;
+every sample starts with the same sequence header and decodes with av1 to one 640x360 key frame; the user data unregistered SEI is present as private
 metadata (type 6); the HDR copy has the MDCV and CLL bytes on every frame. For `m4_full.mp4` and
 `m4a_full.mp4`: the audio samples (bytes and durations) and the `mp4a` entry equal the source's;
 the audio edit list is the offset edit only (the source's last edit with `segment_duration` 0);
@@ -66,8 +66,7 @@ recipe's `mdcv` and `clli` bytes, and the copy's entry the same. The `m4a_full.m
 `stsh`, `saiz` and `saio` is `SampleTable`. The `m4a.mov` entry's `nclc` `colr` with its
 primaries, transfer or matrix set to 9 is `Colour`, and its width or height 2 larger is
 `SampleEntryBox`; the `m4a_full.mp4` `nclx` `colr` with the full-range bit set is `Colour`.
-Cancel set when the copy seeks to the third
-video sample of `m4_full.mp4` is `Cancelled`. The peak heap of the `m4.mov` and `m4_8s.mov`
+Cancel set when the copy seeks to the third video sample of `m4_full.mp4` is `Cancelled`. The peak heap of the `m4.mov` and `m4_8s.mov`
 copies (body to a buffer reserved up front) is within 10%, and the 8 s copy has 4 fragments.
 The negative fixtures give their codes, and a `max_alloc` below 672 MiB is `LimitExceeded`
 with nothing written. For `m4.mov` and `m4a.mov` (and the `_full` pair)

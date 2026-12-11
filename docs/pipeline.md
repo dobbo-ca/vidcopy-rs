@@ -60,8 +60,8 @@ Each sample's duration is the next kept `pts` minus its own; the last one ends a
 `timing::end`. Sample flags are `video_flags(true, true, false)`, `0x0240_0000`: every sample
 is a sync sample that depends on no other (`sample_depends_on` 2) and may be depended on
 (`sample_is_depended_on` 1), since every frame is a key frame whose `refresh_frame_flags` is
-0xFF (AV1 5.9.2), so other samples may refer to it. The `av01` entry keeps `pasp`, `mdcv`, `clli`, `amve` whole; `clap` and the `tkhd`
-size are scaled exactly; `colr` is `nclx` from the VUI.
+0xFF (AV1 5.9.2), so other samples may refer to it. The `av01` entry keeps `pasp`, `mdcv`,
+`clli`, `amve` whole; `clap` and the `tkhd` size are scaled exactly; `colr` is `nclx` from the VUI.
 
 Audio samples keep their bytes, durations and flags (`WriteSample::copy`); the `mp4a` entry,
 `hdlr` and `sgpd` boxes are copied byte for byte. The audio edit list is at most one offset edit
