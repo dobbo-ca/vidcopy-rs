@@ -69,8 +69,9 @@ is a sync sample that depends on no other (`sample_depends_on` 2) and may be dep
 `clli`, `amve` whole; `clap` and the `tkhd` size are scaled exactly; `colr` is `nclx` from the VUI.
 
 Audio samples keep their bytes, durations and flags (`WriteSample::copy`); the `mp4a` entry,
-`hdlr` and `sgpd` boxes are copied byte for byte. The audio edit list is at most one offset edit
-(`segment_duration` 0, the source `media_time`), as the isobmff writer makes it. The raw boxes
+`hdlr` and `sgpd` boxes are copied byte for byte, and the `smhd` balance is kept. The audio edit list
+is at most one edit of the source's `media_time` and length: its `segment_duration` plus the one of a
+source empty edit (0 stays 0), as the isobmff writer makes it. The raw boxes
 go where isobmff places them: top-level ones between `ftyp` and `moov`, `moov` children after
 `mvex`, `trak` children after `mdia` of the track with the same id.
 
@@ -97,7 +98,7 @@ go where isobmff places them: top-level ones between `ftyp` and `moov`, `moov` c
 | an audio track with `sdtp`, `padb`, `stdp`, `subs`, `stps`, `stsh`, `saiz` or `saio` (in its `stbl` or a `traf`), or a `traf` `sgpd` or `sbgp` (from `CopiedTrack::read`) | `SampleTable` |
 | `emsg`, `prft` | `PositionalBox` |
 | data after the last box | `Container` |
-| a box in an audio track other than `udta`, `meta`, `uuid` and what the writer copies or rebuilds (`dinf`, `smhd`, `hdlr`, `sgpd`, `sbgp`); the sample tables and `tapt` that isobmff refuses keep its own code | `Container` |
+| a box in an audio track other than `udta`, `meta`, `uuid` in the `trak` and what the writer copies or rebuilds in its place (`dinf`, `hdlr` and at most one `smhd` in `minf`, `sgpd` and `sbgp` in `stbl`), or the padding boxes `free`, `skip` and `wide` at any level, which are dropped (from `CopiedTrack::read`) | `Container` |
 | a top-level or `moov` box that is not `udta`, `meta` or `uuid` and that the writer does not rebuild (`mdat`, `free`, `skip`, `wide`, `pnot`, `mvex`, `sidx`, `styp`, `mfra`, `mfro`, `ssix`, `iods`, ...) | `Container` |
 | raw metadata boxes over 16 MiB | `MetadataSize` |
 | a `meta` at any level whose `iloc` has an extent at a file offset (construction method 0), or a `meta` that cannot be read | `Container` |
@@ -121,7 +122,7 @@ Three boxes are accepted in the source and removed because they would be invalid
 track's `minf/hdlr` (the QuickTime data handler: it names the data-reference handler of the
 source `dinf`, which the copy replaces with its own). `iods` and `pnot` are on the rebuilt list
 of the top-level and `moov` rule above; `minf/hdlr` is a track box the writer never copies (the
-audio track's allow-list names it, the video track keeps only its raw boxes).
+isobmff audio box list names it, the video track keeps only its raw boxes).
 
 ## Errors
 
