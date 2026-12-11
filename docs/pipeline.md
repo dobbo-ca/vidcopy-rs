@@ -11,9 +11,8 @@ metadata boxes (`udta`, `meta`, `uuid`) byte for byte, and the video `tapt` scal
 ## Dependencies
 
 The four crates are git dependencies pinned by `rev` (`Cargo.toml`); the only crates.io crate in
-the tree is `rayon`, through yuvscale. hevc-rs and av1-rs pin an older isobmff-rs of their own,
-so the tree holds two isobmff copies. That is harmless: no isobmff type crosses a crate boundary
-(hevc takes the `hvcC` payload as bytes, av1 returns bytes).
+the tree is `rayon`, through yuvscale. hevc-rs and av1-rs pin the same isobmff-rs rev, so the
+tree holds one isobmff copy and a demux fix reaches every crate at once.
 
 ## Types
 
