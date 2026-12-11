@@ -1385,6 +1385,7 @@ mod tests {
         assert_eq!(check_short_side(100, 15), size);
         assert_eq!(check_short_side(4096, 2162), size);
     }
+
     #[test]
     fn colr_against_vui() {
         use isobmff::Colr;
