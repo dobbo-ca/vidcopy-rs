@@ -256,6 +256,14 @@ fn check(name: &str, size: (u32, u32), level: u8) -> Checked {
         assert_eq!(f.frame_type, 0, "key frame");
         frames.push(f);
     }
+    // Every checked copy is kept in `VIDCOPY_OUT` as `<stem>.av1.mp4`, for tools that read real
+    // copies (the SSIMULACRA2 measurement, tests/fixtures/score.sh, and other checkers).
+    if let Some(dir) = std::env::var_os("VIDCOPY_OUT") {
+        let dir = PathBuf::from(dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let stem = name.split('.').next().unwrap();
+        std::fs::write(dir.join(format!("{stem}.av1.mp4")), &file).unwrap();
+    }
     (frames, q_idx, file)
 }
 
@@ -282,16 +290,10 @@ fn m4_inter_with_b_frames() {
 #[test]
 fn m4a_all_intra() {
     let _g = serial();
-    let (frames, q_idx, file) = check("m4a.mov", (640, 360), 1);
+    let (frames, q_idx, _) = check("m4a.mov", (640, 360), 1);
     assert_eq!(frames.len(), 60);
     assert!(has_udu(&frames[0]));
     steps("m4a", &q_idx);
-    // The copy for the SSIMULACRA2 measurement (tests/fixtures/score.sh).
-    if let Some(dir) = std::env::var_os("VIDCOPY_OUT") {
-        let dir = PathBuf::from(dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        std::fs::write(dir.join("m4a.av1.mp4"), file).unwrap();
-    }
 }
 
 #[test]

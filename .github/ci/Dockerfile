@@ -39,7 +39,8 @@ FROM fixture-tools AS fixtures
 COPY tests/fixtures/ /work/
 RUN sh /work/make.sh /fixtures
 
-# The pipeline tests over the fixtures, in release; the m4a copy is kept in /out for `quality`.
+# The pipeline tests over the fixtures, in release; every checked copy is kept in /out (`quality`
+# reads the m4a copy).
 FROM src AS pipeline
 COPY --from=fixtures /fixtures /fixtures
 ENV VIDCOPY_FIXTURES=/fixtures VIDCOPY_OUT=/out
