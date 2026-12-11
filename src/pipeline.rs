@@ -702,7 +702,10 @@ fn check_short_side(w: u32, h: u32) -> Result<(), Error> {
 /// 2, 6, 13, 14, 15, 16 and 18, matrix 1, 2, 5, 6 and 9 (`docs/pipeline.md`).
 fn colour_allowed(v: &hevc::Vui) -> bool {
     matches!(v.colour_primaries, 1 | 2 | 5 | 6 | 9)
-        && matches!(v.transfer_characteristics, 1 | 2 | 6 | 13 | 14 | 15 | 16 | 18)
+        && matches!(
+            v.transfer_characteristics,
+            1 | 2 | 6 | 13 | 14 | 15 | 16 | 18
+        )
         && matches!(v.matrix_coeffs, 1 | 2 | 5 | 6 | 9)
 }
 
