@@ -174,7 +174,8 @@ picture.
 
 An SEI NAL unit that is not whole `sei_message()`s followed by exactly the 0x80 trailing byte
 is also `Unsupported(Sei)`: the decoder runs with `strict_sei`, so the copy never drops the
-messages after the fault.
+messages after the fault. A picture hash that no check of the picture could use (a reserved
+`hash_type`, a wrong length, a second value of one type, no picture) is refused the same way.
 
 The time code goes into the private type only: av1-rs does not write `metadata_type` 5
 (timecode), whose payload is bit-packed.
