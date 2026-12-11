@@ -1,0 +1,1318 @@
+//! The AV1 copy: demux, HEVC decode, keep or drop, scale, AV1 encode, mux (`docs/pipeline.md`,
+//! Order of operations).
+//!
+//! Three walks over the source timestamps (A: end and class; B: kept frames, `g_min`, `s_max`;
+//! C: the samples in decode order, with a timeline that says keep or drop for each output
+//! picture), one reader shared by all of them. Nothing grows with the length of the source: the
+//! decoder's DPB is the only picture queue and the writer holds one 2 s fragment.
+
+use std::cell::{OnceCell, RefCell};
+use std::io::{self, Read, Seek, SeekFrom, Write};
+use std::sync::atomic::{AtomicBool, Ordering};
+
+use isobmff::{
+    Av1Track, Clap, Extent, MovieSpec, MovieWriter, Nclx, Sample, Track, TrackHeader, WriteSample,
+    copy_edits, video_flags,
+};
+
+use crate::arith::{floor_div, mul, sub};
+use crate::cap::{self, ByteCap};
+use crate::rate::{self, Classifier, Keeper};
+use crate::{Error, Head, Limits, Params, Unsupported, scale, sei, timing};
+
+const MIB: usize = 1 << 20;
+/// The `max_alloc` shares (`docs/pipeline.md`, Budgets): demux, HEVC decode, scaler, vidcopy's
+/// own frame buffers, AV1 encode and the writer.
+const DEMUX: usize = 64 * MIB;
+const DECODE: usize = 256 * MIB;
+const SCALE: usize = 32 * MIB;
+const FRAMES: usize = 128 * MIB;
+const ENCODE: usize = 160 * MIB;
+const MUX: usize = 32 * MIB;
+/// Every share together: 672 MiB.
+const TOTAL: usize = 672 * MIB;
+
+/// The most bytes of raw metadata boxes a source may have.
+const RAW_CAP: u64 = 16 << 20;
+/// The largest single box vidcopy reads whole: the headers, `hvcC`, `pasp`, `mdcv`, `clli`,
+/// `amve`.
+const BOX_CAP: u64 = 1 << 20;
+/// The top-level and track boxes the copy rebuilds, left out of the raw-metadata size.
+const REBUILT: [isobmff::FourCc; 14] = [
+    isobmff::FourCc(*b"mdat"),
+    isobmff::FourCc(*b"free"),
+    isobmff::FourCc(*b"skip"),
+    isobmff::FourCc(*b"wide"),
+    isobmff::FourCc(*b"pnot"),
+    isobmff::FourCc(*b"mvex"),
+    isobmff::FourCc(*b"sidx"),
+    isobmff::FourCc(*b"styp"),
+    isobmff::FourCc(*b"mfra"),
+    isobmff::FourCc(*b"mfro"),
+    isobmff::FourCc(*b"ssix"),
+    isobmff::FourCc(*b"iods"),
+    isobmff::FourCc(*b"dinf"),
+    isobmff::FourCc(*b"vmhd"),
+];
+/// The video sample entry children the copy takes, each at most once (`colr` only `nclx` or
+/// `nclc`, `fiel` only progressive).
+const ENTRY_CHILDREN: [&[u8; 4]; 9] = [
+    b"hvcC", b"colr", b"pasp", b"clap", b"mdcv", b"clli", b"amve", b"btrt", b"fiel",
+];
+
+const TIMING: Error = Error::Unsupported(Unsupported::Timing("timing"));
+const OUTPUT_ORDER: Error = Error::Unsupported(Unsupported::Timing("timing: output order"));
+const OUTPUT_COUNT: Error = Error::Unsupported(Unsupported::Timing("timing: output count"));
+const COLOUR: Error = Error::Unsupported(Unsupported::Colour);
+const CHROMA: Error = Error::Unsupported(Unsupported::ChromaOrDepth);
+const CODEC: Error = Error::Unsupported(Unsupported::Codec);
+const ENTRY: Error = Error::Unsupported(Unsupported::SampleEntryBox);
+const APERTURE: Error = Error::Unsupported(Unsupported::ApertureBox);
+const CONTAINER: Error = Error::Unsupported(Unsupported::Container);
+const DOLBY: Error = Error::Unsupported(Unsupported::DolbyVision);
+const WRITER: Error = Error::Malformed("writer");
+
+/// Writes the AV1 copy of the HEVC video in `src`: the body (the movie fragments) goes to
+/// `av1_body` as it is made and the head (`ftyp`, `moov`, `sidx`) is returned. The stored copy is
+/// the head followed by the body; on `Err` the caller discards the body.
+///
+/// This version copies a source with one HEVC video track and no other track, and no raw
+/// metadata boxes (`udta`, `meta`, `uuid`) and no `tapt`: those are `TrackType`, `Container`
+/// and `ApertureBox` until the copy carries them.
+///
+/// Memory is bounded by the `max_alloc` shares of `docs/pipeline.md` (672 MiB together; a
+/// smaller `limits.max_alloc` is `LimitExceeded` before anything is read). Threads: a quarter
+/// of `limits.max_threads` (at least 1) decode and scale, and up to 8 of the rest encode. The
+/// cancel flag is checked before every sample, and more often inside each crate.
+///
+/// # Errors
+///
+/// Every [`Error`]; the `Unsupported` codes are listed in `docs/pipeline.md`.
+pub fn encode_av1<R: Read + Seek, W: Write>(
+    src: R,
+    av1_body: W,
+    params: &Params,
+    limits: &Limits,
+    cancel: &AtomicBool,
+) -> Result<Head, Error> {
+    check_budget(limits.max_alloc)?;
+    let (d, e) = threads(limits.max_threads);
+    let demux = isobmff::Limits {
+        max_alloc: DEMUX,
+        max_threads: 1,
+        ..isobmff::Limits::default()
+    };
+    let hevc_limits = hevc::Limits {
+        max_alloc: DECODE,
+        max_threads: d,
+        ..hevc::Limits::default()
+    };
+    let av1_limits = av1::Limits {
+        max_alloc: ENCODE,
+        max_threads: e,
+        ..av1::Limits::default()
+    };
+    let mux = isobmff::Limits {
+        max_alloc: MUX,
+        max_threads: 1,
+        max_fragments: limits.max_fragments,
+        ..isobmff::Limits::default()
+    };
+    let cell = RefCell::new(src);
+    let sh = Shared(&cell);
+
+    // Setup 1-2: the movie and the probe.
+    let movie = isobmff::read_movie(sh, &demux, cancel)?;
+    let track = probe(&movie)?;
+    let entry = track.entries.first().ok_or(CODEC)?;
+    let kids = isobmff::children(sh, entry.range, &demux, cancel)?;
+    check_entry(entry, &kids)?;
+    let config = entry
+        .config()
+        .filter(|p| &p.kind.0 == b"hvcC")
+        .ok_or(CODEC)?;
+    let hvcc = read_box(&cell, config.range)?;
+    let whole = |kind: &[u8; 4]| -> Result<Option<Vec<u8>>, Error> {
+        kids.iter()
+            .find(|(k, _)| &k.0 == kind)
+            .map(|&(_, x)| read_box(&cell, x))
+            .transpose()
+    };
+    let (pasp, mdcv, clli, amve) = (
+        whole(b"pasp")?,
+        whole(b"mdcv")?,
+        whole(b"clli")?,
+        whole(b"amve")?,
+    );
+    let info = hevc::probe_hvcc(&hvcc, &hevc_limits)?;
+    check_format(&info)?;
+    let vui = info.vui.ok_or(COLOUR)?;
+    if !colour_allowed(&vui) {
+        return Err(COLOUR);
+    }
+    let src_size = (info.width, info.height);
+    if !(16..=2160).contains(&info.width.min(info.height)) {
+        return Err(Error::Unsupported(Unsupported::Size));
+    }
+    let ts = track.timescale;
+
+    // Walk A: the end of the source and the frame-rate class, in one pass.
+    let mut classifier = Classifier::new(ts)?;
+    let mut walk_err = None;
+    let mut first = None;
+    let mut max_sample = 0u64;
+    let walk = track.presentation(sh, &demux, cancel).map_while(|s| {
+        let r = s.map_err(Error::from).and_then(|s| {
+            let p = pts(&s)?;
+            classifier.push(p)?;
+            if first.is_none() {
+                first = Some(p);
+            }
+            max_sample = max_sample.max(s.range.length);
+            Ok((i128::from(s.dts), i64::from(s.cto), s.duration))
+        });
+        match r {
+            Ok(v) => Some(v),
+            Err(e) => {
+                walk_err = Some(e);
+                None
+            }
+        }
+    });
+    let p_end = timing::end(walk, ts, !track.edits.is_empty());
+    if let Some(e) = walk_err {
+        return Err(e);
+    }
+    let p_end = p_end?;
+    let p0 = first.ok_or(Error::Unsupported(Unsupported::VideoTrackCount))?;
+    let target = rate::target(classifier.finish()?, params.full_frame_rate);
+
+    // Walk B: the kept frames, their smallest gap and the most of them in one second.
+    let mut keeper = Keeper::new(ts, target, params.full_frame_rate)?;
+    for s in track.presentation(sh, &demux, cancel) {
+        keeper.push(pts(&s?)?)?;
+    }
+    keeper.finish()?;
+    let timing = av1::VideoTiming {
+        timescale: ts,
+        min_gap: keeper.g_min(),
+        max_frames_per_second: keeper.s_max(),
+    };
+
+    // Level and byte cap.
+    let size = scale::size(src_size.0, src_size.1, params.short_side_cap)?;
+    let level = cap::Level::av1(av1::choose_level(
+        size.0,
+        size.1,
+        &timing,
+        None,
+        &av1_limits,
+    )?)?;
+    let bytecap = ByteCap::new(level, size.0, size.1, ts, params.q, params.r)?;
+
+    // Edits: AV1 has no reorder, so delta is 0 (design 7.3).
+    if track
+        .edits
+        .iter()
+        .any(|e| e.rate_integer != 1 || e.rate_fraction != 0)
+    {
+        return Err(Error::Unsupported(Unsupported::EditListRate));
+    }
+    let edits = copy_edits(&track.edits, 0, i128::from(p0), p_end, ts, movie.timescale)?;
+    let start = u64::try_from(
+        i128::from(p0)
+            .checked_add(i128::from(edits.shift))
+            .ok_or(TIMING)?,
+    )
+    .map_err(|_| TIMING)?;
+
+    // The copied headers and the video track of the head.
+    let mvhd = read_box(&cell, movie.mvhd)?;
+    let tkhd = read_box(&cell, track.tkhd)?;
+    let mdhd = read_box(&cell, track.mdhd)?;
+    let hdlr = read_box(&cell, track.hdlr)?;
+    let clap = entry
+        .video
+        .and_then(|v| v.clap)
+        .map(|c| scale_clap(c, src_size, size))
+        .transpose()?;
+    let template = Av1Track {
+        header: TrackHeader {
+            tkhd: &tkhd,
+            mdhd: &mdhd,
+            hdlr: &hdlr,
+            edits: &edits.edits,
+            start,
+        },
+        width: scale_16_16(track.width, size.0, src_size.0)?,
+        height: scale_16_16(track.height, size.1, src_size.1)?,
+        entry_width: u16::try_from(size.0).map_err(|_| Error::Unsupported(Unsupported::Size))?,
+        entry_height: u16::try_from(size.1).map_err(|_| Error::Unsupported(Unsupported::Size))?,
+        av1c: &[],
+        colr: Nclx {
+            primaries: u16::from(vui.colour_primaries),
+            transfer: u16::from(vui.transfer_characteristics),
+            matrix: u16::from(vui.matrix_coeffs),
+            full_range: vui.video_full_range,
+        },
+        pasp: pasp.as_deref(),
+        mdcv: mdcv.as_deref(),
+        clli: clli.as_deref(),
+        amve: amve.as_deref(),
+        clap,
+        tapt: None,
+    };
+
+    // Scaler and our own frame buffers.
+    let (dst_loc, position) =
+        scale::siting(Some(vui.chroma_sample_loc_type_top)).map_err(|_| COLOUR)?;
+    let src_loc = yuvscale::ChromaLoc::from_h273(vui.chroma_sample_loc_type_top).ok_or(COLOUR)?;
+    let dst_loc = dst_loc
+        .and_then(yuvscale::ChromaLoc::from_h273)
+        .unwrap_or(src_loc);
+    let depth = info.bit_depth_luma;
+    let scale_limits = yuvscale::Limits {
+        max_alloc: SCALE,
+        max_threads: d,
+        pool: if d > 1 {
+            Some(yuvscale::ThreadPool::new(d)?)
+        } else {
+            None
+        },
+        ..yuvscale::Limits::default()
+    };
+    let scaler = if size == src_size && dst_loc == src_loc {
+        None
+    } else {
+        let spec = yuvscale::Spec {
+            src: (usize_of(src_size.0)?, usize_of(src_size.1)?),
+            dst: (usize_of(size.0)?, usize_of(size.1)?),
+            depth: u32::from(depth),
+            filter: yuvscale::Filter::Lanczos3,
+            chroma: src_loc,
+            dst_chroma: dst_loc,
+        };
+        Some(yuvscale::Scaler::new(&spec, &scale_limits, cancel)?)
+    };
+    let bufs = Buffers::new(src_size, size, depth, scaler.is_some(), max_sample)?;
+
+    // Walk C with its timeline: decode order in, output order out.
+    let mut frames = Frames {
+        timeline: Timeline::new(track, sh, &demux, cancel, target, params.full_frame_rate)?,
+        kept: Timeline::new(track, sh, &demux, cancel, target, params.full_frame_rate)?,
+        next_kept: None,
+        sei: sei::State::default(),
+        src: info.clone(),
+        vui,
+        color: av1::ColorInfo {
+            color_primaries: vui.colour_primaries,
+            transfer_characteristics: vui.transfer_characteristics,
+            matrix_coefficients: vui.matrix_coeffs,
+            color_range: vui.video_full_range,
+            chroma_sample_position: position as u8,
+        },
+        size,
+        scaler,
+        scale_limits,
+        dst8: bufs.dst8,
+        out16: bufs.out16,
+        cap: bytecap,
+        opts: av1::EncodeOptions {
+            quality: params.q,
+            speed: av1::Speed::Default,
+            still_picture: false,
+            video: Some(timing),
+        },
+        av1_limits,
+        seq: None,
+        p0,
+        p_end,
+        ts,
+        fragment: 0,
+        delta: None,
+        outputs: 0,
+        cancel,
+    };
+    frames.next_kept = frames.kept.next_kept()?;
+    let av1c_cell = OnceCell::new();
+    let spec_cell = OnceCell::new();
+    let mut out = Mux {
+        writer: None,
+        body: Some(av1_body),
+        av1c: &av1c_cell,
+        spec: &spec_cell,
+        mvhd: &mvhd,
+        template,
+        limits: mux,
+        cancel,
+        id: track.id,
+    };
+    let opts = hevc::Options {
+        metadata: true,
+        check_hash: false,
+        ..hevc::Options::default()
+    };
+    let mut dec = hevc::Decoder::with_hvcc(&hvcc, &opts, &hevc_limits)?;
+    // lengthSizeMinusOne: the low 2 bits of hvcC byte 21 (the decoder checked the record).
+    let len_size = usize::from(hvcc.get(21).ok_or(CODEC)? & 3).saturating_add(1);
+    let mut sample = bufs.sample;
+    for s in track.samples(sh, &demux, cancel) {
+        if cancel.load(Ordering::Relaxed) {
+            return Err(Error::Cancelled);
+        }
+        let s = s?;
+        read_into(&cell, s.range, &mut sample)?;
+        if dolby_nal(&sample, len_size) {
+            return Err(DOLBY);
+        }
+        // The tag carries the presentation time, bit for bit.
+        dec.push(&sample, pts(&s)? as u64, cancel)?;
+        while let Some((tag, pic)) = dec.pull() {
+            if let Some(k) = frames.picture(tag, &pic)? {
+                out.push(k)?;
+            }
+        }
+    }
+    dec.flush()?;
+    while let Some((tag, pic)) = dec.pull() {
+        if let Some(k) = frames.picture(tag, &pic)? {
+            out.push(k)?;
+        }
+    }
+    // Every sample gives exactly one picture (PicOutputFlag 0 is caught here).
+    if frames.outputs != track.sample_count || frames.timeline.next()?.is_some() {
+        return Err(OUTPUT_COUNT);
+    }
+    out.finish()
+}
+
+/// `max_alloc` covers every share, or `LimitExceeded`.
+fn check_budget(max_alloc: usize) -> Result<(), Error> {
+    if max_alloc < TOTAL {
+        return Err(Error::LimitExceeded);
+    }
+    Ok(())
+}
+
+/// `(d, e)`: `d = max(1, T/4)` threads decode and scale, `e = min(8, T - d)` (at least 1)
+/// encode, of `T = max(1, max_threads)`.
+fn threads(max_threads: usize) -> (usize, usize) {
+    let t = max_threads.max(1);
+    let d = t.checked_div(4).unwrap_or(0).max(1);
+    (d, t.saturating_sub(d).clamp(1, 8))
+}
+
+/// The probe of the movie (fail closed): the one HEVC video track.
+fn probe(movie: &isobmff::Movie) -> Result<&Track, Error> {
+    let mut video = movie.tracks.iter().filter(|t| &t.handler.0 == b"vide");
+    let track = video
+        .next()
+        .ok_or(Error::Unsupported(Unsupported::VideoTrackCount))?;
+    if video.next().is_some() {
+        return Err(Error::Unsupported(Unsupported::VideoTrackCount));
+    }
+    // Audio is copied in a later version; any other track is never copied.
+    if movie.tracks.len() != 1 {
+        return Err(Error::Unsupported(Unsupported::TrackType));
+    }
+    let facts = movie.facts(&REBUILT)?;
+    if facts.emsg > 0 || facts.prft > 0 {
+        return Err(Error::Unsupported(Unsupported::PositionalBox));
+    }
+    if facts.tail.is_some() {
+        return Err(CONTAINER);
+    }
+    if facts.raw_bytes > RAW_CAP {
+        return Err(Error::Unsupported(Unsupported::MetadataSize));
+    }
+    // Raw metadata boxes are copied in a later version: none at any level yet.
+    let raw = |k: &isobmff::FourCc| matches!(&k.0, b"udta" | b"meta" | b"uuid");
+    let r = &track.raw;
+    if movie.other_boxes.iter().any(|(k, _)| raw(k))
+        || track.other_boxes.iter().any(|(k, _)| raw(k))
+        || !movie.frag_meta.is_empty()
+        || !r.udta.is_empty()
+        || !r.meta.is_empty()
+        || !r.uuid.is_empty()
+        || !r.tref.is_empty()
+    {
+        return Err(CONTAINER);
+    }
+    if !r.tapt.is_empty() {
+        return Err(APERTURE);
+    }
+    match track.entries.as_slice() {
+        [e] if matches!(&e.kind.0, b"hvc1" | b"hev1") => Ok(track),
+        [e] if matches!(&e.kind.0, b"dvh1" | b"dvhe") => Err(DOLBY),
+        _ => Err(CODEC),
+    }
+}
+
+/// A Dolby Vision RPU (NAL 62) or enhancement layer (NAL 63) in a length-prefixed sample: the
+/// first header byte is `0x7c..=0x7f`. A bad length stops the walk; the decoder rejects it.
+fn dolby_nal(mut s: &[u8], len_size: usize) -> bool {
+    while let Some((len, rest)) = s.split_at_checked(len_size) {
+        let n = len.iter().try_fold(0usize, |a, &b| {
+            a.checked_mul(256)?.checked_add(usize::from(b))
+        });
+        let Some((nal, tail)) = n.and_then(|n| rest.split_at_checked(n)) else {
+            return false;
+        };
+        if nal.first().is_some_and(|&b| matches!(b, 0x7c..=0x7f)) {
+            return true;
+        }
+        s = tail;
+    }
+    false
+}
+
+/// The sample entry children: the allow-list, each type at most once.
+fn check_entry(
+    entry: &isobmff::SampleEntry,
+    kids: &[(isobmff::FourCc, Extent)],
+) -> Result<(), Error> {
+    if kids.iter().any(|(k, _)| matches!(&k.0, b"dvcC" | b"dvvC")) {
+        return Err(DOLBY);
+    }
+    for (i, (k, _)) in kids.iter().enumerate() {
+        if !ENTRY_CHILDREN.contains(&&k.0) || kids.iter().take(i).any(|(p, _)| p == k) {
+            return Err(ENTRY);
+        }
+    }
+    let v = entry.video.ok_or(CODEC)?;
+    let n = v.counts;
+    if n.colr_icc > 0 || n.colr_other > 0 || v.invalid.is_some() {
+        return Err(ENTRY);
+    }
+    if v.fiel.is_some_and(|f| !f.is_progressive()) {
+        return Err(ENTRY);
+    }
+    Ok(())
+}
+
+/// 4:2:0 at 8 or 10 bits, luma and chroma alike.
+fn check_format(info: &hevc::Info) -> Result<(), Error> {
+    if info.chroma_format != hevc::ChromaFormat::Yuv420
+        || info.bit_depth_luma != info.bit_depth_chroma
+        || !matches!(info.bit_depth_luma, 8 | 10)
+    {
+        return Err(CHROMA);
+    }
+    Ok(())
+}
+
+/// The colour codes the copy takes: primaries 1 and 9, transfer 1, 13, 14, 15 and 18, matrix 1
+/// and 9.
+fn colour_allowed(v: &hevc::Vui) -> bool {
+    matches!(v.colour_primaries, 1 | 9)
+        && matches!(v.transfer_characteristics, 1 | 13 | 14 | 15 | 18)
+        && matches!(v.matrix_coeffs, 1 | 9)
+}
+
+/// What every picture's VUI must share with the first: codes, range and chroma siting.
+fn colour_key(v: &hevc::Vui) -> (u8, u8, u8, bool, u8) {
+    (
+        v.colour_primaries,
+        v.transfer_characteristics,
+        v.matrix_coeffs,
+        v.video_full_range,
+        v.chroma_sample_loc_type_top,
+    )
+}
+
+/// The presentation time of a sample, checked.
+fn pts(s: &Sample) -> Result<i64, Error> {
+    s.dts.checked_add(i64::from(s.cto)).ok_or(TIMING)
+}
+
+fn usize_of(v: u32) -> Result<usize, Error> {
+    usize::try_from(v).map_err(|_| Error::LimitExceeded)
+}
+
+/// A raw 16.16 `tkhd` size scaled by `new / src`, half up: `(2 * v * new + src) / (2 * src)`.
+fn scale_16_16(v: u32, new: u32, src: u32) -> Result<u32, Error> {
+    let src = u128::from(src);
+    u128::from(v)
+        .checked_mul(u128::from(new))
+        .and_then(|n| n.checked_mul(2))
+        .and_then(|n| n.checked_add(src))
+        .and_then(|n| n.checked_div(src.checked_mul(2)?))
+        .and_then(|n| u32::try_from(n).ok())
+        .ok_or(APERTURE)
+}
+
+/// The source `clap` for the copy's size: each width fraction times `w / src_w`, each height
+/// fraction times `h / src_h`, exact, reduced by their gcd. A result past 32 bits is
+/// `ApertureBox`.
+fn scale_clap(c: Clap, src: (u32, u32), new: (u32, u32)) -> Result<Clap, Error> {
+    let (width_n, width_d) = ratio(i64::from(c.width_n), c.width_d, new.0, src.0)?;
+    let (height_n, height_d) = ratio(i64::from(c.height_n), c.height_d, new.1, src.1)?;
+    let (horiz_off_n, horiz_off_d) = ratio(i64::from(c.horiz_off_n), c.horiz_off_d, new.0, src.0)?;
+    let (vert_off_n, vert_off_d) = ratio(i64::from(c.vert_off_n), c.vert_off_d, new.1, src.1)?;
+    Ok(Clap {
+        width_n: u32::try_from(width_n).map_err(|_| APERTURE)?,
+        width_d,
+        height_n: u32::try_from(height_n).map_err(|_| APERTURE)?,
+        height_d,
+        horiz_off_n: i32::try_from(horiz_off_n).map_err(|_| APERTURE)?,
+        horiz_off_d,
+        vert_off_n: i32::try_from(vert_off_n).map_err(|_| APERTURE)?,
+        vert_off_d,
+    })
+}
+
+/// `(n * new) / (d * src)` reduced: the numerator (signed) and the denominator.
+fn ratio(n: i64, d: u32, new: u32, src: u32) -> Result<(i64, u32), Error> {
+    let num = i128::from(n).checked_mul(i128::from(new)).ok_or(APERTURE)?;
+    let den = i128::from(d)
+        .checked_mul(i128::from(src))
+        .filter(|&v| v > 0)
+        .ok_or(APERTURE)?;
+    let g = gcd(num.unsigned_abs(), den.unsigned_abs()).max(1);
+    let g = i128::try_from(g).map_err(|_| APERTURE)?;
+    let num = num.checked_div(g).ok_or(APERTURE)?;
+    let den = den.checked_div(g).ok_or(APERTURE)?;
+    Ok((
+        i64::try_from(num).map_err(|_| APERTURE)?,
+        u32::try_from(den).map_err(|_| APERTURE)?,
+    ))
+}
+
+fn gcd(mut a: u128, mut b: u128) -> u128 {
+    while let Some(r) = a.checked_rem(b) {
+        a = b;
+        b = r;
+    }
+    a
+}
+
+/// The fragment of a kept frame: `floor((pts - p0) / 2 s)`. A fragment starts at the first kept
+/// frame at or after each 2 s boundary of the clock `pts - p0`.
+fn fragment(pts: i64, p0: i64, ts: u32) -> Result<i128, Error> {
+    floor_div(
+        sub(i128::from(pts), i128::from(p0))?,
+        mul(2, i128::from(ts))?,
+    )
+}
+
+/// One source reader for every walk and every sample read. The walks seek before every read
+/// (isobmff `read_at`), so they interleave on one reader.
+struct Shared<'a, R>(&'a RefCell<R>);
+
+impl<R> Clone for Shared<'_, R> {
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+
+impl<R> Copy for Shared<'_, R> {}
+
+fn busy() -> io::Error {
+    io::Error::other("reader in use")
+}
+
+impl<R: Read> Read for Shared<'_, R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        self.0.try_borrow_mut().map_err(|_| busy())?.read(buf)
+    }
+}
+
+impl<R: Seek> Seek for Shared<'_, R> {
+    fn seek(&mut self, pos: SeekFrom) -> io::Result<u64> {
+        self.0.try_borrow_mut().map_err(|_| busy())?.seek(pos)
+    }
+}
+
+fn io_err(e: io::Error) -> Error {
+    if e.kind() == io::ErrorKind::UnexpectedEof {
+        Error::Malformed("truncated")
+    } else {
+        Error::Io(e.kind())
+    }
+}
+
+/// Reads the bytes of `e` into `buf` (resized to fit; it was reserved for the largest sample).
+fn read_into<R: Read + Seek>(r: &RefCell<R>, e: Extent, buf: &mut Vec<u8>) -> Result<(), Error> {
+    let len = usize::try_from(e.length).map_err(|_| Error::LimitExceeded)?;
+    buf.clear();
+    buf.try_reserve(len).map_err(|_| Error::LimitExceeded)?;
+    buf.resize(len, 0);
+    let mut r = r.try_borrow_mut().map_err(|_| io_err(busy()))?;
+    r.seek(SeekFrom::Start(e.offset)).map_err(io_err)?;
+    r.read_exact(buf).map_err(io_err)
+}
+
+/// A small box (at most 1 MiB) read whole.
+fn read_box<R: Read + Seek>(r: &RefCell<R>, e: Extent) -> Result<Vec<u8>, Error> {
+    if e.length > BOX_CAP {
+        return Err(Error::LimitExceeded);
+    }
+    let mut v = Vec::new();
+    read_into(r, e, &mut v)?;
+    Ok(v)
+}
+
+/// vidcopy's own buffers, sized and checked against the frame share before decoding.
+struct Buffers {
+    dst8: Vec<u8>,
+    out16: Vec<u16>,
+    sample: Vec<u8>,
+}
+
+impl Buffers {
+    /// One source picture (which the decoder hands over), the copy's planes as `u16`, the 8-bit
+    /// scaled planes when 8-bit is scaled, and the largest sample: within 128 MiB, or
+    /// `LimitExceeded`.
+    fn new(
+        src: (u32, u32),
+        dst: (u32, u32),
+        depth: u8,
+        scaled: bool,
+        max_sample: u64,
+    ) -> Result<Self, Error> {
+        const LIMIT: Error = Error::LimitExceeded;
+        let samples = |(w, h): (u32, u32)| -> Result<u64, Error> {
+            let luma = u64::from(w).checked_mul(u64::from(h)).ok_or(LIMIT)?;
+            let chroma = u64::from(w.div_ceil(2))
+                .checked_mul(u64::from(h.div_ceil(2)))
+                .ok_or(LIMIT)?;
+            luma.checked_add(chroma.checked_mul(2).ok_or(LIMIT)?)
+                .ok_or(LIMIT)
+        };
+        let per = u64::from(depth.div_ceil(8));
+        let n_src = samples(src)?;
+        let n_dst = samples(dst)?;
+        let dst8 = if scaled && depth == 8 { n_dst } else { 0 };
+        let need = [
+            n_src.checked_mul(per),
+            n_dst.checked_mul(2),
+            Some(dst8),
+            Some(max_sample),
+        ]
+        .into_iter()
+        .try_fold(0u64, |acc, x| acc.checked_add(x?))
+        .ok_or(LIMIT)?;
+        if need > FRAMES as u64 {
+            return Err(LIMIT);
+        }
+        let alloc = |n: u64| usize::try_from(n).map_err(|_| LIMIT);
+        let mut b = Self {
+            dst8: Vec::new(),
+            out16: Vec::new(),
+            sample: Vec::new(),
+        };
+        b.dst8.try_reserve_exact(alloc(dst8)?).map_err(|_| LIMIT)?;
+        b.dst8.resize(alloc(dst8)?, 0);
+        b.out16
+            .try_reserve_exact(alloc(n_dst)?)
+            .map_err(|_| LIMIT)?;
+        b.sample
+            .try_reserve_exact(alloc(max_sample)?)
+            .map_err(|_| LIMIT)?;
+        Ok(b)
+    }
+}
+
+/// One presentation-order walk with the keep rule: each frame's `pts` and whether it is kept.
+struct Timeline<'a, R> {
+    walk: isobmff::Presentation<'a, Shared<'a, R>>,
+    keeper: Keeper,
+    pending: Option<i64>,
+}
+
+impl<'a, R: Read + Seek> Timeline<'a, R> {
+    fn new(
+        track: &'a Track,
+        r: Shared<'a, R>,
+        limits: &isobmff::Limits,
+        cancel: &'a AtomicBool,
+        target: Option<(u32, u32)>,
+        full_frame_rate: bool,
+    ) -> Result<Self, Error> {
+        Ok(Self {
+            walk: track.presentation(r, limits, cancel),
+            keeper: Keeper::new(track.timescale, target, full_frame_rate)?,
+            pending: None,
+        })
+    }
+
+    /// The next frame in presentation order and whether it is kept; `None` at the end.
+    fn next(&mut self) -> Result<Option<(i64, bool)>, Error> {
+        loop {
+            match self.walk.next().transpose()? {
+                Some(s) => {
+                    let p = pts(&s)?;
+                    let prev = self.pending.replace(p);
+                    if let (Some(prev), Some(keep)) = (prev, self.keeper.push(p)?) {
+                        return Ok(Some((prev, keep)));
+                    }
+                }
+                None => {
+                    return match self.pending.take() {
+                        Some(p) => Ok(Some((p, self.keeper.finish()?.unwrap_or(false)))),
+                        None => Ok(None),
+                    };
+                }
+            }
+        }
+    }
+
+    /// The next kept frame's `pts`.
+    fn next_kept(&mut self) -> Result<Option<i64>, Error> {
+        while let Some((p, keep)) = self.next()? {
+            if keep {
+                return Ok(Some(p));
+            }
+        }
+        Ok(None)
+    }
+}
+
+/// A kept frame, encoded, for the writer.
+struct Kept {
+    enc: av1::Encoded,
+    sample: WriteSample,
+    /// The frame starts a new fragment.
+    cut: bool,
+}
+
+/// The per-picture state of walk C.
+struct Frames<'a, R> {
+    /// Every frame in presentation order, with keep or drop.
+    timeline: Timeline<'a, R>,
+    /// The kept frames only, one ahead of `timeline`.
+    kept: Timeline<'a, R>,
+    /// The `pts` of the next kept frame.
+    next_kept: Option<i64>,
+    sei: sei::State,
+    /// The `hvcC` stream facts and VUI every picture must match.
+    src: hevc::Info,
+    vui: hevc::Vui,
+    color: av1::ColorInfo,
+    size: (u32, u32),
+    scaler: Option<yuvscale::Scaler>,
+    scale_limits: yuvscale::Limits,
+    dst8: Vec<u8>,
+    out16: Vec<u16>,
+    cap: ByteCap,
+    opts: av1::EncodeOptions,
+    av1_limits: av1::Limits,
+    /// Frame 0's sequence header; every later one must equal it.
+    seq: Option<Vec<u8>>,
+    p0: i64,
+    p_end: i128,
+    ts: u32,
+    fragment: i128,
+    /// The last kept frame's decode gap, for the last frame.
+    delta: Option<u64>,
+    outputs: u64,
+    cancel: &'a AtomicBool,
+}
+
+impl<R: Read + Seek> Frames<'_, R> {
+    /// One output picture: the order, format, colour and SEI checks, then for a kept frame the
+    /// scale and the byte-capped encode.
+    fn picture(&mut self, tag: u64, pic: &hevc::Picture) -> Result<Option<Kept>, Error> {
+        let (pts, keep) = self.timeline.next()?.ok_or(OUTPUT_COUNT)?;
+        if tag != pts as u64 {
+            return Err(OUTPUT_ORDER);
+        }
+        self.outputs = self.outputs.checked_add(1).ok_or(OUTPUT_COUNT)?;
+        let i = &pic.info;
+        check_format(i)?;
+        if i.bit_depth_luma != self.src.bit_depth_luma {
+            return Err(CHROMA);
+        }
+        if (i.width, i.height) != (self.src.width, self.src.height) {
+            return Err(Error::Unsupported(Unsupported::Size));
+        }
+        let vui = i.vui.ok_or(COLOUR)?;
+        if colour_key(&vui) != colour_key(&self.vui) {
+            return Err(COLOUR);
+        }
+        let md = self.sei.update(&pic.sei)?;
+        if !keep {
+            return Ok(None);
+        }
+        if self.next_kept != Some(pts) {
+            return Err(Error::Malformed("timeline"));
+        }
+        self.next_kept = self.kept.next_kept()?;
+        let delta = match self.next_kept {
+            Some(n) => {
+                Some(u64::try_from(sub(i128::from(n), i128::from(pts))?).map_err(|_| TIMING)?)
+            }
+            None => self.delta,
+        };
+        self.delta = delta;
+        let end = self.next_kept.map_or(self.p_end, i128::from);
+        let duration = u32::try_from(sub(end, i128::from(pts))?).map_err(|_| TIMING)?;
+
+        let (w, h) = (usize_of(self.size.0)?, usize_of(self.size.1)?);
+        let c = w.div_ceil(2);
+        let planes = planes(
+            pic,
+            self.scaler.as_mut(),
+            &self.scale_limits,
+            (w, h),
+            &mut self.dst8,
+            &mut self.out16,
+            self.cancel,
+        )?;
+        let img = av1::Image {
+            width: self.size.0,
+            height: self.size.1,
+            bit_depth: self.src.bit_depth_luma,
+            layout: av1::Layout::Yuv420,
+            planes,
+            strides: [w, c, c],
+            color: self.color,
+        };
+        let (opts, lim, cancel) = (self.opts, &self.av1_limits, self.cancel);
+        let mut last = None;
+        self.cap.push(pts, delta, |quality| {
+            let opts = av1::EncodeOptions { quality, ..opts };
+            let e = av1::encode_with_metadata(&img, &opts, &md, lim, cancel)?;
+            let sample_bytes = u64::try_from(e.sample().len()).map_err(|_| TIMING)?;
+            let seq = u64::try_from(e.sequence_header.len()).map_err(|_| TIMING)?;
+            let size = cap::Encoded {
+                sample_bytes,
+                frame_obu_bytes: sample_bytes.saturating_sub(seq),
+            };
+            last = Some(e);
+            Ok::<_, Error>(size)
+        })?;
+        let enc = last.ok_or(Error::Malformed("encode"))?;
+        if *self.seq.get_or_insert_with(|| enc.sequence_header.clone()) != enc.sequence_header {
+            return Err(Error::Malformed("sequence header changed"));
+        }
+        let frag = fragment(pts, self.p0, self.ts)?;
+        let cut = frag > self.fragment;
+        self.fragment = self.fragment.max(frag);
+        Ok(Some(Kept {
+            enc,
+            sample: WriteSample {
+                duration,
+                cto: 0,
+                flags: video_flags(true, true, true),
+            },
+            cut,
+        }))
+    }
+}
+
+/// `[Y, U, V]` of `p` split at `luma` and `luma + chroma`.
+fn split3<T>(p: &[T], luma: usize, chroma: usize) -> Option<[&[T]; 3]> {
+    let (y, rest) = p.split_at_checked(luma)?;
+    let (u, v) = rest.split_at_checked(chroma)?;
+    Some([y, u, v.get(..chroma)?])
+}
+
+fn split3_mut<T>(p: &mut [T], luma: usize, chroma: usize) -> Option<[&mut [T]; 3]> {
+    let (y, rest) = p.split_at_mut_checked(luma)?;
+    let (u, v) = rest.split_at_mut_checked(chroma)?;
+    Some([y, u, v.get_mut(..chroma)?])
+}
+
+/// The copy's planes as `u16` (`av1::Image` takes `u16` at every depth): a 10-bit picture at
+/// identity size as it is; otherwise scaled (8-bit as `u8`) and written to `out`.
+fn planes<'p>(
+    pic: &'p hevc::Picture,
+    scaler: Option<&mut yuvscale::Scaler>,
+    lim: &yuvscale::Limits,
+    (w, h): (usize, usize),
+    dst8: &mut [u8],
+    out: &'p mut Vec<u16>,
+    cancel: &AtomicBool,
+) -> Result<[&'p [u16]; 3], Error> {
+    use hevc::Samples::{U8, U16};
+    const BAD: Error = Error::Malformed("planes");
+    let [y, u, v] = pic.planes.as_slice() else {
+        return Err(CHROMA);
+    };
+    let (cw, ch) = (w.div_ceil(2), h.div_ceil(2));
+    let luma = w.checked_mul(h).ok_or(BAD)?;
+    let chroma = cw.checked_mul(ch).ok_or(BAD)?;
+    let total = chroma
+        .checked_mul(2)
+        .and_then(|c| c.checked_add(luma))
+        .ok_or(BAD)?;
+    let src_w = usize_of(y.width)?;
+    let src_h = usize_of(y.height)?;
+    let strides = [w, cw, cw];
+    let src_strides = [src_w, usize_of(u.width)?, usize_of(v.width)?];
+    match (&y.samples, &u.samples, &v.samples) {
+        (U16(a), U16(b), U16(c)) => {
+            let Some(s) = scaler else {
+                return Ok([a.as_slice(), b.as_slice(), c.as_slice()]);
+            };
+            out.resize(total, 0);
+            let [oy, ou, ov] = split3_mut(out.as_mut_slice(), luma, chroma).ok_or(BAD)?;
+            let src = yuvscale::Frame420 {
+                planes: [a.as_slice(), b.as_slice(), c.as_slice()],
+                strides: src_strides,
+                w: src_w,
+                h: src_h,
+            };
+            let mut dst = yuvscale::Frame420Mut {
+                planes: [oy, ou, ov],
+                strides,
+                w,
+                h,
+            };
+            s.scale(&mut dst, &src, lim, cancel)?;
+        }
+        (U8(a), U8(b), U8(c)) => {
+            let narrow: [&[u8]; 3] = match scaler {
+                None => [a.as_slice(), b.as_slice(), c.as_slice()],
+                Some(s) => {
+                    let [oy, ou, ov] = split3_mut(dst8, luma, chroma).ok_or(BAD)?;
+                    let src = yuvscale::Frame420 {
+                        planes: [a.as_slice(), b.as_slice(), c.as_slice()],
+                        strides: src_strides,
+                        w: src_w,
+                        h: src_h,
+                    };
+                    let mut dst = yuvscale::Frame420Mut {
+                        planes: [oy, ou, ov],
+                        strides,
+                        w,
+                        h,
+                    };
+                    s.scale(&mut dst, &src, lim, cancel)?;
+                    split3(dst8, luma, chroma).ok_or(BAD)?
+                }
+            };
+            out.clear();
+            out.extend(narrow.iter().flat_map(|p| p.iter().map(|&s| u16::from(s))));
+        }
+        _ => return Err(CHROMA),
+    }
+    let out: &'p [u16] = out;
+    split3(out, luma, chroma).ok_or(BAD)
+}
+
+/// The writer, made at the first kept frame (it needs that frame's `av1C`).
+struct Mux<'a, W> {
+    writer: Option<MovieWriter<'a, W>>,
+    body: Option<W>,
+    av1c: &'a OnceCell<Vec<u8>>,
+    spec: &'a OnceCell<MovieSpec<'a>>,
+    mvhd: &'a [u8],
+    /// The video track; `av1c` is filled at the first frame.
+    template: Av1Track<'a>,
+    limits: isobmff::Limits,
+    cancel: &'a AtomicBool,
+    id: u32,
+}
+
+impl<W: Write> Mux<'_, W> {
+    fn push(&mut self, k: Kept) -> Result<(), Error> {
+        if self.writer.is_none() {
+            let (av1c_cell, spec_cell) = (self.av1c, self.spec);
+            let av1c = [k.enc.av1c.as_slice(), k.enc.sequence_header.as_slice()].concat();
+            let _ = av1c_cell.set(av1c);
+            let av1c = av1c_cell.get().ok_or(WRITER)?;
+            let _ = spec_cell.set(MovieSpec {
+                mvhd: self.mvhd,
+                video: Av1Track {
+                    av1c,
+                    ..self.template
+                },
+                audio: &[],
+                raw: None,
+            });
+            let spec = spec_cell.get().ok_or(WRITER)?;
+            let body = self.body.take().ok_or(WRITER)?;
+            self.writer = Some(MovieWriter::new(body, spec, &self.limits, self.cancel)?);
+        }
+        let w = self.writer.as_mut().ok_or(WRITER)?;
+        if k.cut {
+            w.cut()?;
+        }
+        w.push(self.id, k.sample, k.enc.sample())?;
+        Ok(())
+    }
+
+    fn finish(self) -> Result<Head, Error> {
+        let (head, _) = self.writer.ok_or(OUTPUT_COUNT)?.finish()?;
+        Ok(head)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Cursor;
+
+    #[test]
+    fn budget_edge() {
+        assert_eq!(DEMUX + DECODE + SCALE + FRAMES + ENCODE + MUX, TOTAL);
+        assert_eq!(check_budget(672 << 20), Ok(()));
+        assert_eq!(check_budget((672 << 20) - 1), Err(Error::LimitExceeded));
+        assert_eq!(check_budget(671 << 20), Err(Error::LimitExceeded));
+        assert_eq!(check_budget(usize::MAX), Ok(()));
+    }
+
+    #[test]
+    fn thread_split() {
+        assert_eq!(threads(0), (1, 1));
+        assert_eq!(threads(1), (1, 1));
+        assert_eq!(threads(2), (1, 1));
+        assert_eq!(threads(4), (1, 3));
+        assert_eq!(threads(8), (2, 6));
+        assert_eq!(threads(16), (4, 8));
+        assert_eq!(threads(64), (16, 8));
+    }
+
+    #[test]
+    fn colour_sets() {
+        let mut v = hevc::Vui {
+            aspect_ratio_idc: 0,
+            aspect_ratio: None,
+            video_format: 5,
+            video_full_range: false,
+            colour_primaries: 1,
+            transfer_characteristics: 1,
+            matrix_coeffs: 1,
+            chroma_sample_loc_type_top: 0,
+            chroma_sample_loc_type_bottom: 0,
+            default_display_window: None,
+        };
+        assert!(colour_allowed(&v));
+        for t in [1, 13, 14, 15, 18] {
+            v.transfer_characteristics = t;
+            assert!(colour_allowed(&v), "{t}");
+        }
+        // PQ and unspecified.
+        for t in [2, 16] {
+            v.transfer_characteristics = t;
+            assert!(!colour_allowed(&v), "{t}");
+        }
+        v.transfer_characteristics = 18;
+        v.colour_primaries = 9;
+        v.matrix_coeffs = 9;
+        assert!(colour_allowed(&v));
+        v.matrix_coeffs = 2;
+        assert!(!colour_allowed(&v));
+        v.matrix_coeffs = 9;
+        v.colour_primaries = 12;
+        assert!(!colour_allowed(&v));
+    }
+
+    #[test]
+    fn tkhd_and_clap_scaling() {
+        // 1920x1080 to 1280x720: the tkhd size and an identity clap.
+        assert_eq!(scale_16_16(1920 << 16, 1280, 1920), Ok(1280 << 16));
+        assert_eq!(scale_16_16(1080 << 16, 720, 1080), Ok(720 << 16));
+        // The tapt example of the writer: 1916.0 becomes 0x04FD5555 (rounded down).
+        assert_eq!(scale_16_16(0x077C_0000, 1280, 1920), Ok(0x04FD_5555));
+        // Halves round up.
+        assert_eq!(scale_16_16(3, 960, 1920), Ok(2));
+        assert_eq!(scale_16_16(1, 540, 1080), Ok(1));
+        let c = Clap {
+            width_n: 1920,
+            width_d: 1,
+            height_n: 1080,
+            height_d: 1,
+            horiz_off_n: 0,
+            horiz_off_d: 1,
+            vert_off_n: 0,
+            vert_off_d: 1,
+        };
+        let s = scale_clap(c, (1920, 1080), (1280, 720)).unwrap();
+        assert_eq!(
+            (s.width_n, s.width_d, s.height_n, s.height_d),
+            (1280, 1, 720, 1)
+        );
+        assert_eq!((s.horiz_off_n, s.horiz_off_d), (0, 1));
+        // 1916/1 x 1280/1920 = 3832/3; an offset of -2/1 becomes -4/3.
+        let c = Clap {
+            width_n: 1916,
+            horiz_off_n: -2,
+            ..c
+        };
+        let s = scale_clap(c, (1920, 1080), (1280, 720)).unwrap();
+        assert_eq!((s.width_n, s.width_d), (3832, 3));
+        assert_eq!((s.horiz_off_n, s.horiz_off_d), (-4, 3));
+        // A zero denominator and a result past 32 bits.
+        assert_eq!(
+            scale_clap(Clap { width_d: 0, ..c }, (1920, 1080), (1280, 720)),
+            Err(APERTURE)
+        );
+        let big = Clap {
+            width_n: u32::MAX,
+            width_d: 1,
+            ..c
+        };
+        assert_eq!(scale_clap(big, (1, 1080), (2, 720)), Err(APERTURE));
+    }
+
+    #[test]
+    fn fragment_cuts() {
+        // ts 600, p0 100: the boundaries are 1300 and 2500 (2 s after p0).
+        assert_eq!(fragment(100, 100, 600), Ok(0));
+        assert_eq!(fragment(1299, 100, 600), Ok(0));
+        assert_eq!(fragment(1300, 100, 600), Ok(1));
+        assert_eq!(fragment(2499, 100, 600), Ok(1));
+        assert_eq!(fragment(2500, 100, 600), Ok(2));
+        // A negative p0 counts from p0, not from 0.
+        assert_eq!(fragment(1198, -1, 600), Ok(0));
+        assert_eq!(fragment(1199, -1, 600), Ok(1));
+    }
+
+    #[test]
+    fn dolby_nals() {
+        // 4-byte lengths: a slice (type 1, 0x02) then an RPU (type 62, 0x7c).
+        let s = [0, 0, 0, 2, 0x02, 0x01, 0, 0, 0, 2, 0x7c, 0x01];
+        assert!(dolby_nal(&s, 4));
+        assert!(!dolby_nal(s.get(..6).unwrap_or(&[]), 4));
+        // 2-byte lengths: an empty NAL, then an EL NAL (type 63, 0x7e).
+        assert!(dolby_nal(&[0, 0, 0, 2, 0x7e, 0x01], 2));
+        // A length beyond the data stops the walk.
+        assert!(!dolby_nal(&[0, 9, 0x7c, 0x01], 2));
+    }
+
+    #[test]
+    fn frame_budget() {
+        // 4K 10-bit to 1080p: well within 128 MiB.
+        assert!(Buffers::new((3840, 2160), (1920, 1080), 10, true, 8 << 20).is_ok());
+        // The largest sample alone over the share.
+        assert!(matches!(
+            Buffers::new((64, 64), (64, 64), 8, false, 128 << 20),
+            Err(Error::LimitExceeded)
+        ));
+    }
+
+    /// A fragmented file of 40 samples 20 ticks apart at `ts` 600, in four fragments, made with
+    /// the isobmff writer, for the reader tests.
+    fn movie() -> Vec<u8> {
+        let mvhd = [&[0u8; 12][..], &600u32.to_be_bytes(), &[0; 84]].concat();
+        let tkhd = [
+            &[0u8, 0, 0, 3, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1][..],
+            &[0; 68],
+        ]
+        .concat();
+        let mdhd = [&[0u8; 12][..], &600u32.to_be_bytes(), &[0; 8]].concat();
+        let hdlr = [
+            &[0u8, 0, 0, 33, b'h', b'd', b'l', b'r'][..],
+            &[0; 8],
+            b"vide",
+            &[0; 13],
+        ]
+        .concat();
+        let spec = MovieSpec {
+            mvhd: &mvhd,
+            video: Av1Track {
+                header: TrackHeader {
+                    tkhd: &tkhd,
+                    mdhd: &mdhd,
+                    hdlr: &hdlr,
+                    edits: &[],
+                    start: 0,
+                },
+                width: 64 << 16,
+                height: 48 << 16,
+                entry_width: 64,
+                entry_height: 48,
+                av1c: &[0x81, 0x00, 0x0c, 0x00],
+                colr: Nclx {
+                    primaries: 1,
+                    transfer: 1,
+                    matrix: 1,
+                    full_range: false,
+                },
+                pasp: None,
+                mdcv: None,
+                clli: None,
+                amve: None,
+                clap: None,
+                tapt: None,
+            },
+            audio: &[],
+            raw: None,
+        };
+        let cancel = AtomicBool::new(false);
+        let mut w =
+            MovieWriter::new(Vec::new(), &spec, &isobmff::Limits::default(), &cancel).unwrap();
+        let key = WriteSample {
+            duration: 20,
+            cto: 0,
+            flags: video_flags(true, true, true),
+        };
+        for i in 0..40u8 {
+            if i.is_multiple_of(10) && i > 0 {
+                w.cut().unwrap();
+            }
+            w.push(1, key, &[0x12, 0x00, i]).unwrap();
+        }
+        let (head, body) = w.finish().unwrap();
+        [head, body].concat()
+    }
+
+    #[test]
+    fn shared_interleave() {
+        let file = movie();
+        let cancel = AtomicBool::new(false);
+        let limits = isobmff::Limits::default();
+        let cell = RefCell::new(Cursor::new(file.clone()));
+        let sh = Shared(&cell);
+        let m = isobmff::read_movie(sh, &limits, &cancel).unwrap();
+        let t = &m.tracks[0];
+        // Separate readers.
+        let alone: Vec<Sample> = t
+            .samples(Cursor::new(file.clone()), &limits, &cancel)
+            .map(Result::unwrap)
+            .collect();
+        let pres: Vec<Sample> = t
+            .presentation(Cursor::new(file.clone()), &limits, &cancel)
+            .map(Result::unwrap)
+            .collect();
+        // One shared reader: two walks and the sample reads, interleaved.
+        let mut a = t.samples(sh, &limits, &cancel);
+        let mut b = t.presentation(sh, &limits, &cancel);
+        let mut buf = Vec::new();
+        for (x, y) in alone.iter().zip(&pres) {
+            let s = a.next().unwrap().unwrap();
+            read_into(&cell, s.range, &mut buf).unwrap();
+            assert_eq!(
+                &buf[..],
+                &file[s.range.offset as usize..][..s.range.length as usize]
+            );
+            assert_eq!(s, *x);
+            assert_eq!(b.next().unwrap().unwrap(), *y);
+        }
+        assert!(a.next().is_none() && b.next().is_none());
+        assert_eq!(alone.len(), 40);
+    }
+
+    #[test]
+    fn timeline_matches_plan() {
+        let file = movie();
+        let cancel = AtomicBool::new(false);
+        let limits = isobmff::Limits::default();
+        let cell = RefCell::new(Cursor::new(file));
+        let sh = Shared(&cell);
+        let m = isobmff::read_movie(sh, &limits, &cancel).unwrap();
+        let t = &m.tracks[0];
+        // 40 frames 20 ticks apart at ts 600: 30 fps, every frame kept.
+        let mut tl = Timeline::new(t, sh, &limits, &cancel, None, false).unwrap();
+        let mut n = 0;
+        while let Some((p, keep)) = tl.next().unwrap() {
+            assert_eq!(p, 20 * n);
+            assert!(keep);
+            n += 1;
+        }
+        assert_eq!(n, 40);
+        // A 15 fps target keeps every other frame.
+        let mut tl = Timeline::new(t, sh, &limits, &cancel, Some((15, 1)), false).unwrap();
+        let mut kept = Vec::new();
+        while let Some(p) = tl.next_kept().unwrap() {
+            kept.push(p);
+        }
+        let want = rate::plan((0..40).map(|i| i128::from(20 * i)), 600, false).unwrap();
+        assert_eq!(want.kept.iter().filter(|&&k| k).count(), 40);
+        let plan: Vec<i64> = (0..40).step_by(2).map(|i| 20 * i).collect();
+        assert_eq!(kept, plan);
+    }
+}

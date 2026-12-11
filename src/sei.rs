@@ -126,7 +126,9 @@ fn mdcv(p: &[u8]) -> Result<Vec<u8>, Error> {
     for (d, b) in l.iter_mut().zip(lum.as_chunks::<4>().0) {
         *d = u64::from(u32::from_be_bytes(*b));
     }
-    // AV1 order: red (H.265 index 2), green (0), blue (1), white point.
+    // AV1 order: red (H.265 index 2), green (0), blue (1), white point. The AV1 spec
+    // (AOMediaCodec/av1-spec, 07.bitstream.semantics.md, metadata_hdr_mdcv): "primary_chromaticity_x[ i ]
+    // ... where i = 0,1,2 specifies Red, Green, Blue respectively".
     let [gx, gy, bx, by, rx, ry, wx, wy] = v;
     let [max, min] = l;
     let mut out = Vec::with_capacity(24);
