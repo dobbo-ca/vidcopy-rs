@@ -660,7 +660,7 @@ fn moofs(file: &[u8]) -> Vec<u64> {
 }
 
 /// The AAC and raw-box copy of `name`: the video as for the video-only fixtures; the audio
-/// samples, `mp4a` entry and raw boxes byte for byte; the audio edit an offset edit only; the
+/// samples, `mp4a` entry and raw boxes byte for byte; the audio edit the source's; the
 /// audio interleaved at each of the `frags` fragment cuts.
 fn audio_and_raw(name: &str, n_frames: usize, frags: usize) {
     let (frames, q_idx, file) = check(name, (640, 360), 1);
@@ -695,16 +695,10 @@ fn audio_and_raw(name: &str, n_frames: usize, frags: usize) {
         assert_eq!(bytes(&file, x.range), bytes(&src, y.range), "audio sample");
         assert_eq!(x.duration, y.duration);
     }
-    let offset_edit: Vec<isobmff::Edit> = sa
-        .edits
-        .last()
-        .map(|e| isobmff::Edit {
-            segment_duration: 0,
-            ..*e
-        })
-        .into_iter()
-        .collect();
-    assert_eq!(ca.edits, offset_edit, "audio edit");
+    // One edit with the length of the source's: an end trim stays.
+    assert_eq!(sa.edits.len(), 1);
+    assert!(sa.edits[0].segment_duration > 0);
+    assert_eq!(ca.edits, sa.edits, "audio edit");
     assert!(!s.moov.udta.is_empty(), "ffmpeg's MP4 udta");
     assert_eq!(raw_level(&file, &c.top), raw_level(&src, &s.top), "top");
     assert_eq!(raw_level(&file, &c.moov), raw_level(&src, &s.moov), "moov");

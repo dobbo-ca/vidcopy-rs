@@ -59,7 +59,7 @@ every sample sync with the flags `0x0240_0000` (`sample_is_depended_on` 1); `seq
 every sample starts with the same sequence header and decodes with av1 to one 640x360 key frame; the user data unregistered SEI is present as private
 metadata (type 6); the HDR copy has the MDCV and CLL bytes on every frame. The colour fixtures (`unspec.mov`, `bt601_625.mov`, `bt601_525.mov`, `pq.mov`) copy at 320x180, level 2.0, with the source codes in the AV1 frames and the `nclx` `colr` and no MDCV or CLL; `pq_sei.mov` and `pq_boxes.mov` carry the HDR10 MDCV and CLL bytes on every frame, and `pq_boxes.mov` keeps its `mdcv` and `clli`. For `m4_full.mp4` and
 `m4a_full.mp4`: the audio samples (bytes and durations) and the `mp4a` entry equal the source's;
-the audio edit list is the offset edit only (the source's last edit with `segment_duration` 0);
+the audio edit list equals the source's one edit, its length included;
 the `udta`, `uuid` and `meta` boxes of every level equal the source's (ffmpeg's `moov` `udta`
 must be there); after `sidx` the file is `moof`/`mdat` pairs, one `sidx` reference each (its
 size the pair's, `starts_with_SAP` 1, `SAP_type` 1); an audio sample in a fragment decodes
