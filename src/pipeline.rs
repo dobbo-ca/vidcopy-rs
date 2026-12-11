@@ -4,15 +4,17 @@
 //! Three walks over the source timestamps (A: end and class; B: kept frames, `g_min`, `s_max`;
 //! C: the samples in decode order, with a timeline that says keep or drop for each output
 //! picture), one reader shared by all of them. Nothing grows with the length of the source: the
-//! decoder's DPB is the only picture queue and the writer holds one 2 s fragment.
+//! decoder's DPB is the only picture queue and the writer holds one 2 s fragment. The audio
+//! tracks are copied sample for sample, walked alongside and pushed at each fragment cut.
 
 use std::cell::{OnceCell, RefCell};
 use std::io::{self, Read, Seek, SeekFrom, Write};
+use std::iter::Peekable;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use isobmff::{
-    Av1Track, Clap, Extent, MovieSpec, MovieWriter, Nclx, Sample, Track, TrackHeader, WriteSample,
-    copy_edits, video_flags,
+    Av1Track, Clap, CopiedTrack, Extent, MovieSpec, MovieWriter, Nclx, RawBoxes, RawHead, Sample,
+    Track, TrackAperture, TrackHeader, WriteSample, copy_edits, video_flags,
 };
 
 use crate::arith::{floor_div, mul, sub};
@@ -76,9 +78,11 @@ const WRITER: Error = Error::Malformed("writer");
 /// `av1_body` as it is made and the head (`ftyp`, `moov`, `sidx`) is returned. The stored copy is
 /// the head followed by the body; on `Err` the caller discards the body.
 ///
-/// This version copies a source with one HEVC video track and no other track, and no raw
-/// metadata boxes (`udta`, `meta`, `uuid`) and no `tapt`: those are `TrackType`, `Container`
-/// and `ApertureBox` until the copy carries them.
+/// The source has one HEVC video track and any number of audio tracks, which isobmff copies
+/// byte for byte when it can (`CopiedTrack`); any other track is `TrackType`. The raw metadata
+/// boxes (`udta`, `meta`, `uuid`) are copied byte for byte where isobmff places them
+/// (`RawHead`); one it cannot place, a `tref`, or a `meta` whose `iloc` may point at file
+/// offsets is `Container`. A video `tapt` is scaled with the picture.
 ///
 /// Memory is bounded by the `max_alloc` shares of `docs/pipeline.md` (672 MiB together; a
 /// smaller `limits.max_alloc` is `LimitExceeded` before anything is read). Threads: a quarter
@@ -124,6 +128,16 @@ pub fn encode_av1<R: Read + Seek, W: Write>(
     // Setup 1-2: the movie and the probe.
     let movie = isobmff::read_movie(sh, &demux, cancel)?;
     let track = probe(&movie)?;
+    let sound: Vec<&Track> = movie
+        .tracks
+        .iter()
+        .filter(|t| &t.handler.0 == b"soun")
+        .collect();
+    let copied = sound
+        .iter()
+        .map(|t| CopiedTrack::read(&movie, t, sh, &demux, cancel))
+        .collect::<Result<Vec<_>, _>>()?;
+    let raw = RawHead::read(&movie, sh, &demux, cancel)?;
     let entry = track.entries.first().ok_or(CODEC)?;
     let kids = isobmff::children(sh, entry.range, &demux, cancel)?;
     check_entry(entry, &kids)?;
@@ -236,6 +250,9 @@ pub fn encode_av1<R: Read + Seek, W: Write>(
         .and_then(|v| v.clap)
         .map(|c| scale_clap(c, src_size, size))
         .transpose()?;
+    let tapt = TrackAperture::read(track)?
+        .map(|a| a.scaled(src_size, size))
+        .transpose()?;
     let template = Av1Track {
         header: TrackHeader {
             tkhd: &tkhd,
@@ -260,7 +277,7 @@ pub fn encode_av1<R: Read + Seek, W: Write>(
         clli: clli.as_deref(),
         amve: amve.as_deref(),
         clap,
-        tapt: None,
+        tapt,
     };
 
     // Scaler and our own frame buffers.
@@ -343,6 +360,19 @@ pub fn encode_av1<R: Read + Seek, W: Write>(
         spec: &spec_cell,
         mvhd: &mvhd,
         template,
+        copied: &copied,
+        raw: &raw,
+        audio: sound
+            .iter()
+            .map(|t| AudioWalk {
+                id: t.id,
+                ts: t.timescale,
+                walk: t.samples(sh, &demux, cancel).peekable(),
+            })
+            .collect(),
+        cell: &cell,
+        buf: Vec::new(),
+        ts,
         limits: mux,
         cancel,
         id: track.id,
@@ -402,7 +432,8 @@ fn threads(max_threads: usize) -> (usize, usize) {
     (d, t.saturating_sub(d).clamp(1, 8))
 }
 
-/// The probe of the movie (fail closed): the one HEVC video track.
+/// The probe of the movie (fail closed): the one HEVC video track. The audio tracks are checked
+/// by `CopiedTrack::read`.
 fn probe(movie: &isobmff::Movie) -> Result<&Track, Error> {
     let mut video = movie.tracks.iter().filter(|t| &t.handler.0 == b"vide");
     let track = video
@@ -411,8 +442,11 @@ fn probe(movie: &isobmff::Movie) -> Result<&Track, Error> {
     if video.next().is_some() {
         return Err(Error::Unsupported(Unsupported::VideoTrackCount));
     }
-    // Audio is copied in a later version; any other track is never copied.
-    if movie.tracks.len() != 1 {
+    if movie
+        .tracks
+        .iter()
+        .any(|t| !matches!(&t.handler.0, b"vide" | b"soun"))
+    {
         return Err(Error::Unsupported(Unsupported::TrackType));
     }
     let facts = movie.facts(&REBUILT)?;
@@ -425,27 +459,60 @@ fn probe(movie: &isobmff::Movie) -> Result<&Track, Error> {
     if facts.raw_bytes > RAW_CAP {
         return Err(Error::Unsupported(Unsupported::MetadataSize));
     }
-    // Raw metadata boxes are copied in a later version: none at any level yet.
-    let raw = |k: &isobmff::FourCc| matches!(&k.0, b"udta" | b"meta" | b"uuid");
-    let r = &track.raw;
-    if movie.other_boxes.iter().any(|(k, _)| raw(k))
-        || track.other_boxes.iter().any(|(k, _)| raw(k))
-        || !movie.frag_meta.is_empty()
-        || !r.udta.is_empty()
-        || !r.meta.is_empty()
-        || !r.uuid.is_empty()
-        || !r.tref.is_empty()
-    {
+    // A `meta` whose `iloc` points at file offsets would point at the wrong bytes in the copy;
+    // one that cannot be read might.
+    if facts.meta_file_offset != Some(false) {
         return Err(CONTAINER);
     }
-    if !r.tapt.is_empty() {
-        return Err(APERTURE);
+    // The raw boxes are copied where isobmff places them (`RawHead`: the top level, `moov` and
+    // each `trak`). One it cannot place (fragment level, deeper in a `trak`) and `tref` are
+    // never dropped silently.
+    let raw = |k: &isobmff::FourCc| matches!(&k.0, b"udta" | b"meta" | b"uuid");
+    // Any other top-level or `moov` box the writer does not rebuild is never dropped silently.
+    let head = movie
+        .other_boxes
+        .get(..movie.fragment_other_from)
+        .unwrap_or(&movie.other_boxes);
+    if head.iter().any(|(k, _)| !raw(k) && !REBUILT.contains(k)) {
+        return Err(CONTAINER);
+    }
+    let top = movie
+        .other_boxes
+        .iter()
+        .filter(|(k, _)| raw(k))
+        .all(|&(_, e)| placed(&movie.top, e) || placed(&movie.moov, e));
+    let traks = movie.tracks.iter().all(|t| {
+        t.raw.tref.is_empty()
+            && t.other_boxes
+                .iter()
+                .filter(|(k, _)| raw(k))
+                .all(|&(_, e)| placed(&t.raw, e))
+    });
+    if !(top && traks && movie.frag_meta.is_empty()) {
+        return Err(CONTAINER);
     }
     match track.entries.as_slice() {
         [e] if matches!(&e.kind.0, b"hvc1" | b"hev1") => Ok(track),
         [e] if matches!(&e.kind.0, b"dvh1" | b"dvhe") => Err(DOLBY),
         _ => Err(CODEC),
     }
+}
+
+/// The box at `e` is one that `RawHead` copies at this level: a `udta` or `uuid` of the level,
+/// or a `meta` of the level or inside one of its `udta`.
+fn placed(level: &RawBoxes, e: Extent) -> bool {
+    level.udta.contains(&e) || level.uuid.contains(&e) || level.meta.iter().any(|m| m.whole == e)
+}
+
+/// An audio decode time `dts` (timescale `ats`) before a video presentation time `pts`
+/// (timescale `vts`). Both products fit `i128`.
+/// Media times, edit lists left out: an audio sample can land up to the difference of
+/// the two edits (tens of ms) off the fragment boundary. Map both to the movie timeline if a
+/// player needs it exact.
+fn before(dts: i64, ats: u32, pts: i64, vts: u32) -> bool {
+    let a = i128::from(dts).checked_mul(i128::from(vts));
+    let v = i128::from(pts).checked_mul(i128::from(ats));
+    matches!((a, v), (Some(a), Some(v)) if a < v)
 }
 
 /// A Dolby Vision RPU (NAL 62) or enhancement layer (NAL 63) in a length-prefixed sample: the
@@ -771,6 +838,7 @@ impl<'a, R: Read + Seek> Timeline<'a, R> {
 /// A kept frame, encoded, for the writer.
 struct Kept {
     enc: av1::Encoded,
+    pts: i64,
     sample: WriteSample,
     /// The frame starts a new fragment.
     cut: bool,
@@ -891,6 +959,7 @@ impl<R: Read + Seek> Frames<'_, R> {
         self.fragment = self.fragment.max(frag);
         Ok(Some(Kept {
             enc,
+            pts,
             sample: WriteSample {
                 duration,
                 cto: 0,
@@ -992,8 +1061,15 @@ fn planes<'p>(
     split3(out, luma, chroma).ok_or(BAD)
 }
 
+/// One copied audio track's samples, in decode order, not yet written.
+struct AudioWalk<'a, R: Read + Seek> {
+    id: u32,
+    ts: u32,
+    walk: Peekable<isobmff::Samples<'a, Shared<'a, R>>>,
+}
+
 /// The writer, made at the first kept frame (it needs that frame's `av1C`).
-struct Mux<'a, W> {
+struct Mux<'a, R: Read + Seek, W> {
     writer: Option<MovieWriter<'a, W>>,
     body: Option<W>,
     av1c: &'a OnceCell<Vec<u8>>,
@@ -1001,12 +1077,43 @@ struct Mux<'a, W> {
     mvhd: &'a [u8],
     /// The video track; `av1c` is filled at the first frame.
     template: Av1Track<'a>,
+    copied: &'a [CopiedTrack],
+    raw: &'a RawHead,
+    audio: Vec<AudioWalk<'a, R>>,
+    cell: &'a RefCell<R>,
+    /// One audio sample.
+    buf: Vec<u8>,
+    /// The video timescale.
+    ts: u32,
     limits: isobmff::Limits,
     cancel: &'a AtomicBool,
     id: u32,
 }
 
-impl<W: Write> Mux<'_, W> {
+impl<R: Read + Seek, W: Write> Mux<'_, R, W> {
+    /// Writes the audio samples whose decode time is before `until` (a video `pts`), every one
+    /// left with `None`, into the open fragment.
+    fn audio(&mut self, until: Option<i64>) -> Result<(), Error> {
+        let w = self.writer.as_mut().ok_or(WRITER)?;
+        let vts = self.ts;
+        for a in &mut self.audio {
+            let ats = a.ts;
+            let due = |s: &Result<Sample, isobmff::Error>| match (s, until) {
+                (Ok(s), Some(p)) => before(s.dts, ats, p, vts),
+                _ => true,
+            };
+            while let Some(s) = a.walk.next_if(due) {
+                let s = s?;
+                if s.range.length > BOX_CAP {
+                    return Err(Error::LimitExceeded);
+                }
+                read_into(self.cell, s.range, &mut self.buf)?;
+                w.push(a.id, WriteSample::copy(&s), &self.buf)?;
+            }
+        }
+        Ok(())
+    }
+
     fn push(&mut self, k: Kept) -> Result<(), Error> {
         if self.writer.is_none() {
             let (av1c_cell, spec_cell) = (self.av1c, self.spec);
@@ -1019,22 +1126,29 @@ impl<W: Write> Mux<'_, W> {
                     av1c,
                     ..self.template
                 },
-                audio: &[],
-                raw: None,
+                audio: self.copied,
+                raw: Some(self.raw),
             });
             let spec = spec_cell.get().ok_or(WRITER)?;
             let body = self.body.take().ok_or(WRITER)?;
             self.writer = Some(MovieWriter::new(body, spec, &self.limits, self.cancel)?);
         }
-        let w = self.writer.as_mut().ok_or(WRITER)?;
         if k.cut {
-            w.cut()?;
+            // The audio before the new fragment's first frame closes the open one.
+            self.audio(Some(k.pts))?;
+            self.writer.as_mut().ok_or(WRITER)?.cut()?;
         }
+        let w = self.writer.as_mut().ok_or(WRITER)?;
         w.push(self.id, k.sample, k.enc.sample())?;
         Ok(())
     }
 
-    fn finish(self) -> Result<Head, Error> {
+    /// The audio left goes in the last fragment, then the head.
+    fn finish(mut self) -> Result<Head, Error> {
+        if self.writer.is_none() {
+            return Err(OUTPUT_COUNT);
+        }
+        self.audio(None)?;
         let (head, _) = self.writer.ok_or(OUTPUT_COUNT)?.finish()?;
         Ok(head)
     }
@@ -1159,6 +1273,10 @@ mod tests {
         // A negative p0 counts from p0, not from 0.
         assert_eq!(fragment(1198, -1, 600), Ok(0));
         assert_eq!(fragment(1199, -1, 600), Ok(1));
+        // Audio at 48000 against video at 600: 1 s is 48000 and 600 ticks; equal is not before.
+        assert!(before(47_999, 48_000, 600, 600));
+        assert!(!before(48_000, 48_000, 600, 600));
+        assert!(before(-1024, 48_000, 0, 600));
     }
 
     #[test]
@@ -1248,6 +1366,59 @@ mod tests {
         }
         let (head, body) = w.finish().unwrap();
         [head, body].concat()
+    }
+
+    /// A top-level `meta` (ISO/IEC 14496-12 8.11) with a `pict` `hdlr` and an `iloc` version 1
+    /// of one item: base offset 16 and one extent of 4 bytes, by construction `method` (0 is a
+    /// file offset).
+    fn meta_box(method: u8) -> Vec<u8> {
+        let hdlr = [
+            &[
+                0u8, 0, 0, 33, b'h', b'd', b'l', b'r', 0, 0, 0, 0, 0, 0, 0, 0,
+            ][..],
+            b"pict",
+            &[0; 13],
+        ]
+        .concat();
+        let iloc = [
+            0u8, 0, 0, 36, b'i', b'l', b'o', b'c', 1, 0, 0, 0, // version 1
+            0x44, 0x40, // offset and length 4 bytes, base offset 4 bytes, no index
+            0, 1, // one item
+            0, 1, 0, method, 0, 0, // item 1, construction method, data reference 0
+            0, 0, 0, 16, // base offset
+            0, 1, 0, 0, 0, 0, 0, 0, 0, 4, // one extent: offset 0, length 4
+        ];
+        [
+            &[0u8, 0, 0, 81, b'm', b'e', b't', b'a', 0, 0, 0, 0][..],
+            &hdlr[..],
+            &iloc[..],
+        ]
+        .concat()
+    }
+
+    #[test]
+    fn meta_iloc_file_offsets() {
+        fn probe_with(extra: &[u8]) -> Result<(), Error> {
+            let file = [movie(), extra.to_vec()].concat();
+            let cancel = AtomicBool::new(false);
+            let m = isobmff::parse_movie(&file, &isobmff::Limits::default(), &cancel).unwrap();
+            probe(&m).map(|_| ())
+        }
+        // The test movie is av01, so a probe past the raw-box rules ends at `Codec`.
+        assert_eq!(probe_with(&[]), Err(CODEC));
+        // A top-level udta is placed; a meta with an iloc of construction method 1 is copied.
+        assert_eq!(
+            probe_with(&[0, 0, 0, 8, b'u', b'd', b't', b'a']),
+            Err(CODEC)
+        );
+        assert_eq!(probe_with(&meta_box(1)), Err(CODEC));
+        // Construction method 0: the iloc points at file offsets.
+        assert_eq!(probe_with(&meta_box(0)), Err(CONTAINER));
+        // A top-level box that is neither copied nor rebuilt.
+        assert_eq!(
+            probe_with(&[0, 0, 0, 8, b'X', b't', b'r', b'a']),
+            Err(CONTAINER)
+        );
     }
 
     #[test]

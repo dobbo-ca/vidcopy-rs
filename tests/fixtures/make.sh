@@ -6,9 +6,9 @@
 # ffmpeg 7:5.1.3-1 (FFmpeg 5.1.3) and libx265-199 3.5-2+b1 (x265 3.5). Nothing is downloaded
 # besides those packages.
 #
-# Deterministic output: x265 without a thread pool and with one frame thread, bit-exact muxing,
-# no metadata. The container is MOV: ffmpeg's MP4 mode always writes a udta/meta box, which this
-# version of the copy refuses (raw boxes come in a later version).
+# Deterministic output: x265 without a thread pool and with one frame thread, bit-exact muxing.
+# The first fixtures are MOV with no metadata; m4_full.mp4 and m4a_full.mp4 are MP4, with the
+# udta/meta box ffmpeg's MP4 mode always writes, and AAC audio.
 #
 # A fixture missing from SHA256SUMS fails the run after printing every computed sum, so the
 # file is filled from the first CI log; a sum that differs fails it too.
@@ -64,14 +64,51 @@ ff -f lavfi -i testsrc2=size=320x180:rate=30 -f lavfi -i testsrc2=size=320x180:r
 	-c:v libx265 -preset fast $ffbt709 -x265-params "$one:$bt709" \
 	$mux two_video.mov
 
-# Negative for this version: an audio track (PCM, bit-exact) is TrackType.
+# Negative: an audio track that is not mp4a (PCM, bit-exact) is AudioCodec.
 ff -f lavfi -i testsrc2=size=320x180:rate=30 -f lavfi -i sine=frequency=440:sample_rate=48000 \
 	-map 0:v -map 1:a -frames:v 3 -t 0.1 -pix_fmt yuv420p \
 	-c:v libx265 -preset fast $ffbt709 -x265-params "$one:$bt709" \
 	-c:a pcm_s16le \
 	$mux audio.mov
 
+# M4 full: M4 at 4 s (240 frames, two fragments in the copy) with AAC stereo at 48 kHz, as MP4
+# with ffmpeg's default udta/meta (no title or other tags are set), moov at the end. ffmpeg's
+# AAC encoder is floating point and picks SIMD code by CPU at run time, so `-cpuflags 0`
+# (global, before the inputs) keeps every CI CPU on the C code and the bit-exact flags keep
+# version strings out of the bytes. What is left is glibc libm, which picks its FMA or non-FMA
+# powf/exp2f/log2f by CPU: every GitHub-hosted x86-64 runner has FMA, so CI runs one variant.
+# testsrc2 draws in yuv420p directly, so the video path does not use the flag.
+full="-fflags +bitexact -flags:v +bitexact -flags:a +bitexact -tag:v hvc1 -f mp4"
+aac="-c:a aac -b:a 128k -ac 2 -ar 48000"
+ff -cpuflags 0 -f lavfi -i testsrc2=size=1280x720:rate=60 \
+	-f lavfi -i sine=frequency=440:sample_rate=48000 \
+	-map 0:v -map 1:a -frames:v 240 -t 4 -pix_fmt yuv420p \
+	-c:v libx265 -preset fast $ffbt709 \
+	-x265-params "$one:$bt709:bframes=3:keyint=60:min-keyint=60:open-gop=0" \
+	$aac $full m4_full.mp4
+
+# M4a full: the same at 2 s (120 frames), all intra.
+ff -cpuflags 0 -f lavfi -i testsrc2=size=1280x720:rate=60 \
+	-f lavfi -i sine=frequency=440:sample_rate=48000 \
+	-map 0:v -map 1:a -frames:v 120 -t 2 -pix_fmt yuv420p \
+	-c:v libx265 -preset fast $ffbt709 \
+	-x265-params "$one:$bt709:keyint=1:bframes=0" \
+	$aac $full m4a_full.mp4
+
+# M4 at 8 s (video only, the M4 recipe at 480 frames): the peak heap against the 2 s m4.mov.
+ff -f lavfi -i testsrc2=size=1280x720:rate=60 -frames:v 480 -pix_fmt yuv420p \
+	-c:v libx265 -preset fast $ffbt709 \
+	-x265-params "$one:$bt709:bframes=3:keyint=60:min-keyint=60:open-gop=0" \
+	$mux m4_8s.mov
+
+# Track aperture: ffmpeg's MOV muxer writes a tapt (clef, prof, enof) for a video track whose
+# sample aspect ratio is not 1. 640x360 at 30, 3 frames, 4:3 pixels.
+ff -f lavfi -i testsrc2=size=640x360:rate=30 -frames:v 3 -vf setsar=4/3 -pix_fmt yuv420p \
+	-c:v libx265 -preset fast $ffbt709 -x265-params "$one:$bt709" \
+	$mux tapt.mov
+
 files="m4.mov m4a.mov hdr.mov pq.mov unspec.mov two_video.mov audio.mov"
+files="$files m4_full.mp4 m4a_full.mp4 m4_8s.mov tapt.mov"
 echo "fixture SHA-256 (tests/fixtures/SHA256SUMS):"
 # shellcheck disable=SC2086
 sha256sum $files
