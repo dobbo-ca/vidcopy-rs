@@ -92,7 +92,8 @@ The decode share is for the largest stream of Level 5.1 or 5.2. hevc charges the
 keeps as references and the output copies that wait for their turn, at most
 `2 * MaxDpbSize` = 12 pictures together (H.265 A.4.2: 6 at the largest picture size). At
 4096x2176 and 10 bits, with the motion and block data, that is 323.0 MiB, plus the coded data of
-one picture. A source of Level 6 or above that needs more is `LimitExceeded`.
+one picture and at most 1 MiB of SEI messages for each picture not yet output. A source of
+Level 6 or above that needs more is `LimitExceeded`.
 
 ## Probe
 

@@ -1002,8 +1002,8 @@ fn peak_heap_does_not_grow_with_length() {
 /// One frame of 4096x2176 at 10 bits fits the 160 MiB encode share of `docs/pipeline.md` with
 /// the most threads the pipeline gives. The chroma follows the luma with a sign that differs
 /// between neighbour 8x8 blocks, and one chroma-from-luma block has one sign, so the encoder
-/// splits down to 8x8 and keeps the most block records. The peak heap shows that it did: without
-/// them it stays below 120 MiB.
+/// splits down to 8x8 and keeps the most block records. The peak heap shows that it did: with
+/// 16x16 blocks it is about 123 MiB, with 8x8 about 146 MiB.
 #[test]
 fn encode_share_at_4096x2176() {
     let _g = serial();
@@ -1072,5 +1072,5 @@ fn encode_share_at_4096x2176() {
     let peak = PEAK.load(Ordering::Relaxed).saturating_sub(base);
     let bytes = r.unwrap().sample().len();
     eprintln!("4096x2176 encode: peak heap {peak} B, sample {bytes} B");
-    assert!((120 << 20..=160 << 20).contains(&peak), "peak {peak} B");
+    assert!((136 << 20..=160 << 20).contains(&peak), "peak {peak} B");
 }
