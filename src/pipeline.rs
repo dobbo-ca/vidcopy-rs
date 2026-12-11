@@ -395,6 +395,7 @@ pub fn encode_av1<R: Read + Seek, W: Write>(
     let opts = hevc::Options {
         metadata: true,
         check_hash: false,
+        strict_sei: true,
         ..hevc::Options::default()
     };
     let mut dec = hevc::Decoder::with_hvcc(&hvcc, &opts, &hevc_limits)?;

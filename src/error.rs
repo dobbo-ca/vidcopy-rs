@@ -152,6 +152,8 @@ impl From<hevc::Error> for Error {
             E::InvalidData(what) => Self::Malformed(what),
             E::InterSlice => Self::Malformed("inter slice"),
             E::NoPicture => Self::Malformed("no picture"),
+            // The copy would lose the messages after the fault.
+            E::MalformedSei => unsupported(Unsupported::Sei),
             // `hevc::Error` is non-exhaustive.
             _ => Self::Malformed("hevc"),
         }
@@ -305,6 +307,7 @@ mod tests {
             (E::Cancelled, Error::Cancelled),
             (E::InvalidData("slice"), Error::Malformed("slice")),
             (E::InterSlice, Error::Malformed("inter slice")),
+            (E::MalformedSei, code(Unsupported::Sei)),
         ];
         for (from, to) in cases {
             assert_eq!(Error::from(from.clone()), to, "{from:?}");
