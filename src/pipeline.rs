@@ -339,6 +339,8 @@ pub fn encode_av1<R: Read + Seek, W: Write>(
         kept: Timeline::new(track, sh, &demux, cancel, target, params.full_frame_rate)?,
         next_kept: None,
         sei: sei::State::default(),
+        mdcv: mdcv.as_deref().map(box_payload),
+        clli: clli.as_deref().map(box_payload),
         src: info.clone(),
         vui,
         color: av1::ColorInfo {
@@ -696,12 +698,48 @@ fn check_short_side(w: u32, h: u32) -> Result<(), Error> {
     }
 }
 
-/// The colour codes the copy takes: primaries 1 and 9, transfer 1, 13, 14, 15 and 18, matrix 1
-/// and 9.
+/// The colour codes the copy takes, each field on its own: primaries 1, 2, 5, 6 and 9, transfer 1,
+/// 2, 6, 13, 14, 15, 16 and 18, matrix 1, 2, 5, 6 and 9 (`docs/pipeline.md`).
 fn colour_allowed(v: &hevc::Vui) -> bool {
-    matches!(v.colour_primaries, 1 | 9)
-        && matches!(v.transfer_characteristics, 1 | 13 | 14 | 15 | 18)
-        && matches!(v.matrix_coeffs, 1 | 9)
+    matches!(v.colour_primaries, 1 | 2 | 5 | 6 | 9)
+        && matches!(
+            v.transfer_characteristics,
+            1 | 2 | 6 | 13 | 14 | 15 | 16 | 18
+        )
+        && matches!(v.matrix_coeffs, 1 | 2 | 5 | 6 | 9)
+}
+
+/// The payload of a whole box: what follows its 8-byte header, or its 16-byte one with a
+/// `largesize`.
+fn box_payload(b: &[u8]) -> &[u8] {
+    let at = if b.get(..4) == Some(&[0, 0, 0, 1]) {
+        16
+    } else {
+        8
+    };
+    b.get(at..).unwrap_or_default()
+}
+
+/// When the source entry has an `mdcv` (or `clli`) box, every MDCV (137) (or CLL (144)) SEI
+/// payload must equal the box payload byte for byte, else `Colour`. Both have the same layout;
+/// the SEI lengths are checked first (`sei::State::update`). The `hvcC` SEI messages come with
+/// the first picture.
+fn check_hdr_boxes(
+    sei: &[hevc::SeiMessage],
+    mdcv: Option<&[u8]>,
+    clli: Option<&[u8]>,
+) -> Result<(), Error> {
+    for m in sei {
+        let b = match m.payload_type {
+            137 => mdcv,
+            144 => clli,
+            _ => None,
+        };
+        if b.is_some_and(|b| b != m.payload.as_slice()) {
+            return Err(COLOUR);
+        }
+    }
+    Ok(())
 }
 
 /// What every picture's VUI must share with the first: codes, range and chroma siting.
@@ -981,6 +1019,10 @@ struct Frames<'a, R> {
     /// The `pts` of the next kept frame.
     next_kept: Option<i64>,
     sei: sei::State,
+    /// The payloads of the source entry's `mdcv` and `clli`, which every MDCV and CLL SEI
+    /// message must equal.
+    mdcv: Option<&'a [u8]>,
+    clli: Option<&'a [u8]>,
     /// The `hvcC` stream facts and VUI every picture must match.
     src: hevc::Info,
     vui: hevc::Vui,
@@ -1027,6 +1069,7 @@ impl<R: Read + Seek> Frames<'_, R> {
             return Err(COLOUR);
         }
         let md = self.sei.update(&pic.sei)?;
+        check_hdr_boxes(&pic.sei, self.mdcv, self.clli)?;
         if !keep {
             return Ok(None);
         }
@@ -1344,41 +1387,6 @@ mod tests {
     }
 
     #[test]
-    fn colour_sets() {
-        let mut v = hevc::Vui {
-            aspect_ratio_idc: 0,
-            aspect_ratio: None,
-            video_format: 5,
-            video_full_range: false,
-            colour_primaries: 1,
-            transfer_characteristics: 1,
-            matrix_coeffs: 1,
-            chroma_sample_loc_type_top: 0,
-            chroma_sample_loc_type_bottom: 0,
-            default_display_window: None,
-        };
-        assert!(colour_allowed(&v));
-        for t in [1, 13, 14, 15, 18] {
-            v.transfer_characteristics = t;
-            assert!(colour_allowed(&v), "{t}");
-        }
-        // PQ and unspecified.
-        for t in [2, 16] {
-            v.transfer_characteristics = t;
-            assert!(!colour_allowed(&v), "{t}");
-        }
-        v.transfer_characteristics = 18;
-        v.colour_primaries = 9;
-        v.matrix_coeffs = 9;
-        assert!(colour_allowed(&v));
-        v.matrix_coeffs = 2;
-        assert!(!colour_allowed(&v));
-        v.matrix_coeffs = 9;
-        v.colour_primaries = 12;
-        assert!(!colour_allowed(&v));
-    }
-
-    #[test]
     fn colr_against_vui() {
         use isobmff::Colr;
         let mut v = hevc::Vui {
@@ -1421,6 +1429,80 @@ mod tests {
         assert!(colr_matches(nclx(1, 1, 1, true), &v));
         assert!(!colr_matches(nclx(1, 1, 1, false), &v));
         assert!(colr_matches(nclc(1, 1, 1), &v));
+    }
+
+    #[test]
+    fn colour_allow_list() {
+        let vui = |p, t, m| hevc::Vui {
+            aspect_ratio_idc: 0,
+            aspect_ratio: None,
+            video_format: 5,
+            video_full_range: false,
+            colour_primaries: p,
+            transfer_characteristics: t,
+            matrix_coeffs: m,
+            chroma_sample_loc_type_top: 0,
+            chroma_sample_loc_type_bottom: 0,
+            default_display_window: None,
+        };
+        let ok = |code: u8, list: &[u8]| list.contains(&code);
+        // Every H.273 value of each field, the other two at 1.
+        for c in 0..=u8::MAX {
+            let p = ok(c, &[1, 2, 5, 6, 9]);
+            let t = ok(c, &[1, 2, 6, 13, 14, 15, 16, 18]);
+            let m = ok(c, &[1, 2, 5, 6, 9]);
+            assert_eq!(colour_allowed(&vui(c, 1, 1)), p, "primaries {c}");
+            assert_eq!(colour_allowed(&vui(1, c, 1)), t, "transfer {c}");
+            assert_eq!(colour_allowed(&vui(1, 1, c)), m, "matrix {c}");
+        }
+        // BT.601 625 and 525, unspecified, HDR10 and HLG.
+        for (p, t, m) in [(5, 6, 5), (6, 6, 6), (2, 2, 2), (9, 16, 9), (9, 18, 9)] {
+            assert!(colour_allowed(&vui(p, t, m)), "{p} {t} {m}");
+        }
+        // Still refused: BT.470 M (4), SMPTE 240M (7), linear (8), ICtCp (14).
+        for (p, t, m) in [(4, 1, 1), (7, 1, 1), (1, 8, 1), (9, 16, 14)] {
+            assert!(!colour_allowed(&vui(p, t, m)), "{p} {t} {m}");
+        }
+    }
+
+    #[test]
+    fn hdr_boxes_against_sei() {
+        let sei = |payload_type, payload: &[u8]| hevc::SeiMessage {
+            suffix: false,
+            payload_type,
+            payload: payload.to_vec(),
+        };
+        let mdcv: Vec<u8> = (0..24).collect();
+        let clli = [0x03, 0xe8, 0x01, 0x90];
+        let mut mdcv_box = vec![0, 0, 0, 32];
+        mdcv_box.extend_from_slice(b"mdcv");
+        mdcv_box.extend_from_slice(&mdcv);
+        let mut clli_box = vec![0, 0, 0, 12];
+        clli_box.extend_from_slice(b"clli");
+        clli_box.extend_from_slice(&clli);
+        assert_eq!(box_payload(&mdcv_box), mdcv.as_slice());
+        assert_eq!(box_payload(&clli_box), clli.as_slice());
+        // A largesize header is 16 bytes.
+        let mut large = vec![0, 0, 0, 1];
+        large.extend_from_slice(b"clli");
+        large.extend_from_slice(&20u64.to_be_bytes());
+        large.extend_from_slice(&clli);
+        assert_eq!(box_payload(&large), clli.as_slice());
+        assert_eq!(box_payload(&[0, 0, 0]), &[] as &[u8]);
+
+        let (m, c) = (Some(box_payload(&mdcv_box)), Some(box_payload(&clli_box)));
+        let both = [sei(137, &mdcv), sei(144, &clli), sei(5, &[1, 2, 3])];
+        assert_eq!(check_hdr_boxes(&both, m, c), Ok(()));
+        assert_eq!(check_hdr_boxes(&[], m, c), Ok(()));
+        // No box: any SEI value goes.
+        let mut other = mdcv.clone();
+        other[23] ^= 1;
+        let cll = [0x03, 0xe8, 0x01, 0x91];
+        assert_eq!(check_hdr_boxes(&[sei(137, &other)], None, None), Ok(()));
+        assert_eq!(check_hdr_boxes(&[sei(144, &cll)], m, None), Ok(()));
+        // A box and a different SEI, for each of the two.
+        assert_eq!(check_hdr_boxes(&[sei(137, &other)], m, c), Err(COLOUR));
+        assert_eq!(check_hdr_boxes(&[sei(144, &cll)], m, c), Err(COLOUR));
     }
 
     #[test]

@@ -324,6 +324,70 @@ fn hdr_hlg_metadata_on_every_frame() {
     }
 }
 
+#[test]
+fn colour_codes_copied() {
+    let _g = serial();
+    // 320x180 at 30 at cap 360: identity size, level 2.0, every frame kept; the codes as the
+    // source VUI gives them (2, 2, 2 as no colour description, which AV1 reads as 2).
+    for (name, codes, depth) in [
+        ("unspec.mov", (2, 2, 2), 8),
+        ("bt601_625.mov", (5, 6, 5), 8),
+        ("bt601_525.mov", (6, 6, 6), 8),
+        ("pq.mov", (9, 16, 9), 10),
+    ] {
+        let (frames, _, file) = check(name, (320, 180), 0);
+        assert_eq!(frames.len(), 3, "{name}");
+        // The copy's `colr`: `nclx`, then primaries, transfer and matrix as `u16`.
+        let (colr, _) = entry_child(&file, b"colr");
+        assert_eq!(&file[colr + 8..colr + 12], b"nclx", "{name}");
+        let code = |at: usize| u16::from_be_bytes([file[colr + at], file[colr + at + 1]]);
+        let want = (u16::from(codes.0), u16::from(codes.1), u16::from(codes.2));
+        assert_eq!((code(12), code(14), code(16)), want, "{name}");
+        for f in &frames {
+            let c = &f.color;
+            assert_eq!(
+                (
+                    c.color_primaries,
+                    c.transfer_characteristics,
+                    c.matrix_coefficients
+                ),
+                codes,
+                "{name}"
+            );
+            assert_eq!(f.bit_depth, depth, "{name}");
+            // No mastering display (2) or content light level (1) in these sources.
+            assert!(f.metadata.iter().all(|m| m.metadata_type > 2), "{name}");
+        }
+    }
+}
+
+#[test]
+fn pq_hdr10_metadata() {
+    let _g = serial();
+    // The BT.2020 1000/0.005 cd/m2 vector of docs/pipeline.md, and max-cll 1000,400.
+    let mdcv: Vec<u8> = [46399u16, 19137, 11141, 52232, 8585, 3015, 20493, 21561]
+        .iter()
+        .flat_map(|v| v.to_be_bytes())
+        .chain(256_000u32.to_be_bytes())
+        .chain(82u32.to_be_bytes())
+        .collect();
+    for name in ["pq_sei.mov", "pq_boxes.mov"] {
+        let (frames, _, file) = check(name, (320, 180), 0);
+        assert_eq!(frames.len(), 3, "{name}");
+        for f in &frames {
+            assert_eq!(f.color.transfer_characteristics, 16, "{name}");
+            let md = |t: u64| f.metadata.iter().find(|m| m.metadata_type == t);
+            assert_eq!(md(2).unwrap().payload, mdcv, "{name}");
+            assert_eq!(md(1).unwrap().payload, [0x03, 0xe8, 0x01, 0x90], "{name}");
+        }
+        if name == "pq_boxes.mov" {
+            let src = entry_hdr_boxes(&fixture(name));
+            assert_eq!(src[1][8..], [0x03, 0xe8, 0x01, 0x90], "source clli");
+            assert_eq!(entry_hdr_boxes(&file), src, "copy");
+        }
+    }
+}
+
 /// The whole `mdcv` and `clli` boxes of the video sample entry of `file`.
 fn entry_hdr_boxes(file: &[u8]) -> [Vec<u8>; 2] {
     let cancel = AtomicBool::new(false);
@@ -397,8 +461,8 @@ fn audio_sample_tables_refused() {
 fn refused() {
     let _g = serial();
     let cases = [
-        ("pq.mov", Unsupported::Colour),
-        ("unspec.mov", Unsupported::Colour),
+        ("pq_mdcv_differ.mov", Unsupported::Colour),
+        ("pq_boxes_differ.mov", Unsupported::Colour),
         ("two_video.mov", Unsupported::VideoTrackCount),
         ("audio.mov", Unsupported::AudioCodec),
     ];

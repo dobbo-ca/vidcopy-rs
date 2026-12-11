@@ -38,8 +38,9 @@ pub enum Unsupported {
     RateCap,
     /// An SEI message the copy does not carry (`docs/pipeline.md`).
     Sei,
-    /// No VUI, colour codes outside the allowed sets, codes that change between pictures, or a
-    /// source `colr` that differs from the VUI.
+    /// No VUI, colour codes outside the allowed sets, codes that change between pictures, a
+    /// source `colr` that differs from the VUI, or an MDCV or CLL SEI message that differs from
+    /// the entry's `mdcv` or `clli`.
     Colour,
     /// Not 4:2:0, a luma or chroma depth other than 8 and 10, or none of Main, Main 10, Main Intra
     /// and Main 10 Intra (H.265 A.3.2, A.3.3, A.3.5 Table A.2).
