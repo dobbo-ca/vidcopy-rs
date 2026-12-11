@@ -85,6 +85,8 @@ jobs:
     needs: pipeline
     runs-on: ubuntu-24.04
     timeout-minutes: 20
+    # Firefox does not start as root when $HOME belongs to another user (the image's pwuser).
+    env: { HOME: /root }
     container:
       image: mcr.microsoft.com/playwright:v1.66.0-noble@sha256:34fd38488e4367bb217f88795119f8f07eb2822ee8684d7f24d3430945319bbe
     steps:
