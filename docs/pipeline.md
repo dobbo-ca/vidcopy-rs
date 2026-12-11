@@ -71,7 +71,8 @@ is a sync sample that depends on no other (`sample_depends_on` 2) and may be dep
 Audio samples keep their bytes, durations and flags (`WriteSample::copy`); the `mp4a` entry,
 `hdlr` and `sgpd` boxes are copied byte for byte, and the `smhd` balance is kept. The audio edit list
 is at most one edit of the source's `media_time` and length: its `segment_duration` plus the one of a
-source empty edit (0 stays 0), as the isobmff writer makes it. The raw boxes
+source empty edit (0 stays 0), as the isobmff writer makes it. An edit that ends a movie tick or more
+after its media is `EditList`. The raw boxes
 go where isobmff places them: top-level ones between `ftyp` and `moov`, `moov` children after
 `mvex`, `trak` children after `mdia` of the track with the same id.
 
@@ -175,7 +176,8 @@ picture.
 An SEI NAL unit that is not whole `sei_message()`s followed by exactly the 0x80 trailing byte
 is also `Unsupported(Sei)`: the decoder runs with `strict_sei`, so the copy never drops the
 messages after the fault. A picture hash that no check of the picture could use (a reserved
-`hash_type`, a wrong length, a second value of one type, no picture) is refused the same way.
+`hash_type`, a wrong length, a second value of one type, no picture, past `max_metadata`) is refused
+the same way.
 
 The time code goes into the private type only: av1-rs does not write `metadata_type` 5
 (timecode), whose payload is bit-packed.

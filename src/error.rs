@@ -241,6 +241,7 @@ mod tests {
                 code(Unsupported::Timing("timing: empty edit with media_time")),
             ),
             (E::Unsupported("cmov"), code(Unsupported::Container)),
+            (E::Unsupported("track box"), code(Unsupported::Container)),
             (E::Unsupported("handler"), code(Unsupported::Container)),
             (E::NoMoov, code(Unsupported::Container)),
             (
