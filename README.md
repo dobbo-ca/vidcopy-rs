@@ -16,8 +16,9 @@ sizes, with no dependencies:
 | `rate` | frame-rate class, target rate and kept frames; `rate::plan` and its O(1)-memory streaming core |
 | `timing` | `timing::end`: the end of the source, where the copy's last frame ends |
 | `scale` | `scale::size`: the copy's luma size; `scale::siting`: its chroma siting |
+| `cap` | `cap::ByteCap`: the all-intra AV1 copy's bitrate cap and compressed-size bound, held by a quality ladder |
 
-The rules are specified in [docs/rate.md](docs/rate.md); the tests are listed in
+The rules are specified in [docs/rate.md](docs/rate.md) and [docs/cap.md](docs/cap.md); the tests are listed in
 [docs/testing.md](docs/testing.md). Demux, decode, scale, encode and mux follow.
 
 All rate and timing arithmetic is exact integer arithmetic in `i128`; there are no floats. No

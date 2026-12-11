@@ -19,6 +19,9 @@ pub enum Unsupported {
     Timing,
     /// No video track, or a video track with no samples.
     VideoTrackCount,
+    /// An AV1 copy frame fits neither the level's bitrate cap nor its compressed-size bound at
+    /// any step of the quality ladder (`docs/cap.md`).
+    RateCap,
 }
 
 impl fmt::Display for Error {

@@ -24,6 +24,12 @@ indexing and unchecked arithmetic (`src/lib.rs`).
 | `golden`, `reordered_end`, `errors` | `src/timing.rs` | the `timing::end` table, a B-pyramid ending exactly on its last `pts` (and one tick short), error order |
 | `size_vectors`, `size_errors`, `size_never_grows` | `src/scale.rs` | the size vectors, bad caps and sizes, and every size up to 80x80 at three caps: even and never larger |
 | `siting_table` | `src/scale.rs` | every H.273 value, unspecified and out of range |
+| `m4_ratio_vector` | `src/cap.rs` | the M4 frame-0 vector of [cap.md](cap.md): `B` 261,360 passes, 261,361 is `RateCap` |
+| `window_375000` | `src/cap.rs` | 3 Mbps: a window of exactly 375,000 bytes passes, 375,001 fails; a sample at exactly `p(f) - ts` is outside, one tick later inside |
+| `window_187500` | `src/cap.rs` | AV1 2.0, 1.5 Mbps (`cap_kbps` 1500): a window of exactly 187,500 bytes passes, 187,501 fails |
+| `ladder` | `src/cap.rs` | step 2 kept when steps 0-1 fail and the next frame restarts at `q`; all five fail is `RateCap`; `q` 10 asks 10 then 0; retry 1 starts at `q - 15` and counts as lowered |
+| `single_frame` | `src/cap.rs` | no gap: only `5U >= 4B` (`B` 540,000 passes, 540,001 fails); the same frame with a gap fails |
+| `errors` | `src/cap.rs` | `ts = 0`, a repeated or decreasing `pts`, a 302nd frame in one second (`Timing`), and `encode`'s own error |
 
 ## Generated cases
 
