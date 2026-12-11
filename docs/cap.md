@@ -8,8 +8,8 @@ has no encoder dependency: the caller passes the level numbers and an `encode(qu
 ## Inputs
 
 - `Level`: `cap_kbps` (`MainMbps` of the chosen level in kbps, so 1500 at 2.0 and 3000 at 2.1,
-  or for a Dolby Vision source the lower of that and the DV level's main-tier limit), `main_cr` (`MainCR`: 2 up to 3.1, 4 at 4.x, 6 at 5.0,
-  8 from 5.1) and `max_display_rate` (`MaxDisplayRate`).
+  or for a Dolby Vision source the lower of that and the DV level's main-tier limit), `main_cr` (`MainCR`: 2 up to 3.1, 4 at 4.x)
+  and `max_display_rate` (`MaxDisplayRate`).
 - The copy's coded size `W x H`, the timescale `ts`, the copy's quality `q` and the gate retry
   number `r`.
 - Per kept frame, in increasing `pts`: its `pts`, its planned decode gap `Δ_t` from the timestamp

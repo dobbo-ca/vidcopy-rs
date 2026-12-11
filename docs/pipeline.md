@@ -184,8 +184,9 @@ Vector: x265 `master-display` `G(8500,39850)B(6550,2300)R(35400,14600)WP(15635,1
 ## AV1 level table (`cap::Level::av1`)
 
 `Level::av1(seq_level_idx)` gives the byte cap's numbers (`docs/cap.md`) of a Main-tier level,
-from the spec's Annex A.3 table (as in libaom `av1_level_defs`). 5.1 is the highest level a copy
-may use; any other index (5.2 and above, or one the spec leaves undefined) is
+from the spec's Annex A.3 table (as in libaom `av1_level_defs`). 4.1 is the highest level a copy
+may use until a level 5 copy is proven to decode on hardware; any other index (5.0 and above,
+or one the spec leaves undefined) is
 `Unsupported(LevelLimit)`.
 
 | Level | `seq_level_idx` | `cap_kbps` | `main_cr` | `max_display_rate` |
@@ -196,5 +197,3 @@ may use; any other index (5.2 and above, or one the spec leaves undefined) is
 | 3.1 | 5 | 10,000 | 2 | 31,950,720 |
 | 4.0 | 8 | 12,000 | 4 | 70,778,880 |
 | 4.1 | 9 | 20,000 | 4 | 141,557,760 |
-| 5.0 | 12 | 30,000 | 6 | 267,386,880 |
-| 5.1 | 13 | 40,000 | 8 | 534,773,760 |

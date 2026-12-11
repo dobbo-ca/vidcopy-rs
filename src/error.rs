@@ -41,7 +41,7 @@ pub enum Unsupported {
     Colour,
     /// Not 4:2:0, or a luma or chroma depth other than 8 and 10.
     ChromaOrDepth,
-    /// The copy needs an AV1 level above 5.1.
+    /// The copy needs an AV1 level above 4.1.
     LevelLimit,
     /// A short side outside `16..=2160`.
     Size,
