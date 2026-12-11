@@ -8,7 +8,10 @@ use std::collections::VecDeque;
 use crate::arith::sub;
 use crate::{Error, Unsupported};
 
-const TIMING: Error = Error::Unsupported(Unsupported::Timing);
+const TIMING: Error = Error::Unsupported(Unsupported::Timing("timing"));
+const PTS_ORDER: Error = Error::Unsupported(Unsupported::Timing("timing: pts not increasing"));
+const WINDOW_FULL: Error =
+    Error::Unsupported(Unsupported::Timing("timing: window over 301 frames"));
 const RATE_CAP: Error = Error::Unsupported(Unsupported::RateCap);
 
 /// Window entries, the frame being checked included: the rate plan's `s_max` cap. Every level
@@ -101,7 +104,7 @@ impl ByteCap {
         mut encode: impl FnMut(u8) -> Result<Encoded, E>,
     ) -> Result<u8, E> {
         if self.window.back().is_some_and(|&(last, _)| last >= pts) {
-            return Err(TIMING.into());
+            return Err(PTS_ORDER.into());
         }
         let start = sub(i128::from(pts), i128::from(self.ts))?;
         while let Some(&(p, b)) = self.window.front() {
@@ -112,7 +115,7 @@ impl ByteCap {
             self.sum = self.sum.saturating_sub(u128::from(b));
         }
         if self.window.len() >= WINDOW_CAP {
-            return Err(TIMING.into());
+            return Err(WINDOW_FULL.into());
         }
         let mut prev = None;
         for i in 0..STEPS {
@@ -313,14 +316,14 @@ mod tests {
         assert_eq!(ByteCap::new(L21, 640, 360, 0, 85, 0).err(), Some(TIMING));
         let mut cap = m4(85, 0);
         assert_eq!(cap.push(10, Some(20), |_| sized(1, 0)), Ok(85));
-        assert_eq!(cap.push(10, Some(20), |_| sized(1, 0)), Err(TIMING));
-        assert_eq!(cap.push(9, Some(20), |_| sized(1, 0)), Err(TIMING));
+        assert_eq!(cap.push(10, Some(20), |_| sized(1, 0)), Err(PTS_ORDER));
+        assert_eq!(cap.push(9, Some(20), |_| sized(1, 0)), Err(PTS_ORDER));
         // 301 frames in one second pass the window bound; the 302nd is rejected.
         let mut cap = m4(85, 0);
         for p in 0..301 {
             assert_eq!(cap.push(p, Some(1), |_| sized(1, 0)), Ok(85));
         }
-        assert_eq!(cap.push(301, Some(1), |_| sized(1, 0)), Err(TIMING));
+        assert_eq!(cap.push(301, Some(1), |_| sized(1, 0)), Err(WINDOW_FULL));
         // encode's own error passes through.
         let mut cap = m4(85, 0);
         let fail = Error::Invalid("encode");

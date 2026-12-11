@@ -34,7 +34,7 @@ pub use error::{Error, Unsupported};
 mod arith {
     use crate::{Error, Unsupported};
 
-    const TIMING: Error = Error::Unsupported(Unsupported::Timing);
+    const TIMING: Error = Error::Unsupported(Unsupported::Timing("timing"));
 
     pub(crate) fn add(a: i128, b: i128) -> Result<i128, Error> {
         a.checked_add(b).ok_or(TIMING)

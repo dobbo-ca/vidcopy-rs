@@ -3,7 +3,7 @@
 use crate::arith::add;
 use crate::{Error, Unsupported};
 
-const TIMING: Error = Error::Unsupported(Unsupported::Timing);
+const TIMING: Error = Error::Unsupported(Unsupported::Timing("timing"));
 
 /// `p_end = p0 + D_src`: the first presentation time plus the sum of the video sample durations.
 /// The copy's last kept frame runs to it. `samples` are `(dts, composition offset, duration)` in
