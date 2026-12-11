@@ -68,6 +68,7 @@ const OUTPUT_COUNT: Error = Error::Unsupported(Unsupported::Timing("timing: outp
 const COLOUR: Error = Error::Unsupported(Unsupported::Colour);
 const CHROMA: Error = Error::Unsupported(Unsupported::ChromaOrDepth);
 const CODEC: Error = Error::Unsupported(Unsupported::Codec);
+const AUDIO: Error = Error::Unsupported(Unsupported::AudioCodec);
 const ENTRY: Error = Error::Unsupported(Unsupported::SampleEntryBox);
 const APERTURE: Error = Error::Unsupported(Unsupported::ApertureBox);
 const CONTAINER: Error = Error::Unsupported(Unsupported::Container);
@@ -142,6 +143,11 @@ pub fn encode_av1<R: Read + Seek, W: Write>(
         .iter()
         .map(|t| CopiedTrack::read(&movie, t, sh, &demux, cancel))
         .collect::<Result<Vec<_>, _>>()?;
+    // `CopiedTrack::read` took one `mp4a` entry, one whole box, from each audio track.
+    for t in &sound {
+        let e = t.entries.first().ok_or(AUDIO)?;
+        mp4a_esds(&read_box(&cell, e.range)?).ok_or(AUDIO)?;
+    }
     let raw = RawHead::read(&movie, sh, &demux, cancel)?;
     let entry = track.entries.first().ok_or(CODEC)?;
     let kids = isobmff::children(sh, entry.range, &demux, cancel)?;
@@ -418,8 +424,8 @@ pub fn encode_av1<R: Read + Seek, W: Write>(
         if dolby_nal(&sample, len_size) {
             return Err(DOLBY);
         }
-        // The tag carries the presentation time, bit for bit.
-        dec.push(&sample, pts(&s)? as u64, cancel)?;
+        // The tag carries the decode number: equal presentation times still have one order.
+        dec.push(&sample, s.number, cancel)?;
         while let Some((tag, pic)) = dec.pull() {
             if let Some(k) = frames.picture(tag, &pic)? {
                 out.push(k)?;
@@ -584,6 +590,82 @@ fn dolby_nal(mut s: &[u8], len_size: usize) -> bool {
         s = tail;
     }
     false
+}
+
+/// The `esds` of the `mp4a` entry `b` (one whole box with a 32-bit size), `None` when it is
+/// missing or does not read: the first `esds` (ISO/IEC 14496-14 5.6) among the children after
+/// the 28 bytes of a version 0 entry, each child before it a whole box (a 32-bit size, size 1
+/// with a 64-bit one, or size 0 to the end); after its version and flags, an `ES_Descriptor`
+/// (ISO/IEC 14496-1 7.2.6.5), its `ES_ID` and flags, the fields the flags announce, then a
+/// `DecoderConfigDescriptor` (7.2.6.6). Any `objectTypeIndication` is taken; for MPEG-4 audio
+/// (0x40) the 13 bytes of fixed fields are followed by a `DecoderSpecificInfo` (7.2.6.7) that
+/// holds the audio object type: 5 bits, or 11 when they are 31 (ISO/IEC 14496-3 1.6.2.1).
+fn mp4a_esds(b: &[u8]) -> Option<()> {
+    let mut rest = b.get(36..)?;
+    let esds = loop {
+        let (size, head) = match u32::from_be_bytes(*rest.first_chunk::<4>()?) {
+            0 => (rest.len(), 8),
+            1 => {
+                let large = u64::from_be_bytes(*rest.get(8..)?.first_chunk::<8>()?);
+                (usize::try_from(large).ok()?, 16)
+            }
+            n => (usize::try_from(n).ok()?, 8),
+        };
+        if size < head {
+            return None;
+        }
+        let (child, tail) = rest.split_at_checked(size)?;
+        if child.get(4..8)? == b"esds" {
+            break child.get(head..)?;
+        }
+        rest = tail;
+    };
+    // Version and flags, then `ES_ID` and the flags of `dependsOn_ES_ID` (0x80), a URL (0x40)
+    // and `OCR_ES_Id` (0x20).
+    let es = descriptor(esds.get(4..)?, 3)?;
+    let &[_, _, flags] = es.first_chunk::<3>()?;
+    let mut at = 3usize;
+    if flags & 0x80 != 0 {
+        at = at.saturating_add(2);
+    }
+    if flags & 0x40 != 0 {
+        let n = *es.get(at)?;
+        at = at.saturating_add(1).saturating_add(usize::from(n));
+    }
+    if flags & 0x20 != 0 {
+        at = at.saturating_add(2);
+    }
+    let dcd = descriptor(es.get(at..)?, 4)?;
+    if *dcd.first()? != 0x40 {
+        return Some(());
+    }
+    // `objectTypeIndication`, `streamType`, `bufferSizeDB`, `maxBitrate`, `avgBitrate`.
+    let dsi = descriptor(dcd.get(13..)?, 5)?;
+    let aot = *dsi.first()? >> 3;
+    if aot == 31 && dsi.len() < 2 {
+        return None;
+    }
+    Some(())
+}
+
+/// The payload of the descriptor at the start of `s`, which must be of tag `tag` and fit `s`:
+/// the tag byte, then a size of 1 to 4 bytes of 7 bits each, the high bit set on all but the
+/// last (ISO/IEC 14496-1 8.3.3).
+fn descriptor(s: &[u8], tag: u8) -> Option<&[u8]> {
+    let (&t, mut rest) = s.split_first()?;
+    if t != tag {
+        return None;
+    }
+    let mut size = 0usize;
+    for _ in 0..4 {
+        let (&b, r) = rest.split_first()?;
+        rest = r;
+        size = (size << 7) | usize::from(b & 0x7f);
+        if b & 0x80 == 0 {
+            return rest.get(..size);
+        }
+    }
+    None
 }
 
 /// The sample entry children: the allow-list, each type at most once.
@@ -946,11 +1028,12 @@ impl Buffers {
     }
 }
 
-/// One presentation-order walk with the keep rule: each frame's `pts` and whether it is kept.
+/// One presentation-order walk with the keep rule: each frame's decode number, `pts` and whether
+/// it is kept.
 struct Timeline<'a, R> {
     walk: isobmff::Presentation<'a, Shared<'a, R>>,
     keeper: Keeper,
-    pending: Option<i64>,
+    pending: Option<(u64, i64)>,
 }
 
 impl<'a, R: Read + Seek> Timeline<'a, R> {
@@ -969,20 +1052,21 @@ impl<'a, R: Read + Seek> Timeline<'a, R> {
         })
     }
 
-    /// The next frame in presentation order and whether it is kept; `None` at the end.
-    fn next(&mut self) -> Result<Option<(i64, bool)>, Error> {
+    /// The next frame in presentation order (equal times in decode order): its decode number,
+    /// `pts` and whether it is kept; `None` at the end.
+    fn next(&mut self) -> Result<Option<(u64, i64, bool)>, Error> {
         loop {
             match self.walk.next().transpose()? {
                 Some(s) => {
                     let p = pts(&s)?;
-                    let prev = self.pending.replace(p);
-                    if let (Some(prev), Some(keep)) = (prev, self.keeper.push(p)?) {
-                        return Ok(Some((prev, keep)));
+                    let prev = self.pending.replace((s.number, p));
+                    if let (Some((n, prev)), Some(keep)) = (prev, self.keeper.push(p)?) {
+                        return Ok(Some((n, prev, keep)));
                     }
                 }
                 None => {
                     return match self.pending.take() {
-                        Some(p) => Ok(Some((p, self.keeper.finish()?.unwrap_or(false)))),
+                        Some((n, p)) => Ok(Some((n, p, self.keeper.finish()?.unwrap_or(false)))),
                         None => Ok(None),
                     };
                 }
@@ -990,9 +1074,20 @@ impl<'a, R: Read + Seek> Timeline<'a, R> {
         }
     }
 
+    /// The next frame for the picture the decoder output with `tag`, its sample's decode number:
+    /// its `pts` and whether it is kept. Another number is `Timing("timing: output order")`,
+    /// equal presentation times included; no frame left is `Timing("timing: output count")`.
+    fn pair(&mut self, tag: u64) -> Result<(i64, bool), Error> {
+        let (n, pts, keep) = self.next()?.ok_or(OUTPUT_COUNT)?;
+        if tag != n {
+            return Err(OUTPUT_ORDER);
+        }
+        Ok((pts, keep))
+    }
+
     /// The next kept frame's `pts`.
     fn next_kept(&mut self) -> Result<Option<i64>, Error> {
-        while let Some((p, keep)) = self.next()? {
+        while let Some((_, p, keep)) = self.next()? {
             if keep {
                 return Ok(Some(p));
             }
@@ -1051,10 +1146,7 @@ impl<R: Read + Seek> Frames<'_, R> {
     /// One output picture: the order, format, colour and SEI checks, then for a kept frame the
     /// scale and the byte-capped encode.
     fn picture(&mut self, tag: u64, pic: &hevc::Picture) -> Result<Option<Kept>, Error> {
-        let (pts, keep) = self.timeline.next()?.ok_or(OUTPUT_COUNT)?;
-        if tag != pts as u64 {
-            return Err(OUTPUT_ORDER);
-        }
+        let (pts, keep) = self.timeline.pair(tag)?;
         self.outputs = self.outputs.checked_add(1).ok_or(OUTPUT_COUNT)?;
         let i = &pic.info;
         check_format(i)?;
@@ -1631,6 +1723,98 @@ mod tests {
         assert!(!dolby_nal(&[0, 9, 0x7c, 0x01], 2));
     }
 
+    /// A descriptor of tag `tag` with a 1-byte size.
+    fn desc(tag: u8, payload: &[u8]) -> Vec<u8> {
+        [&[tag, payload.len() as u8][..], payload].concat()
+    }
+
+    /// An `ES_Descriptor` with `flags`, the bytes they announce, and a `DecoderConfigDescriptor`
+    /// of `object` whose `DecoderSpecificInfo` is `asc` (none when `None`).
+    fn es(flags: u8, extra: &[u8], object: u8, asc: Option<&[u8]>) -> Vec<u8> {
+        let dsi = asc.map(|a| desc(5, a)).unwrap_or_default();
+        let dcd = desc(4, &[&[object, 0x15][..], &[0; 11], &dsi].concat());
+        desc(3, &[&[0, 1, flags][..], extra, &dcd].concat())
+    }
+
+    fn boxed(kind: &[u8; 4], payload: &[u8]) -> Vec<u8> {
+        [&(payload.len() as u32 + 8).to_be_bytes()[..], kind, payload].concat()
+    }
+
+    /// An `mp4a` entry of version 0 with these children.
+    fn mp4a(children: &[u8]) -> Vec<u8> {
+        boxed(b"mp4a", &[&[0u8; 28][..], children].concat())
+    }
+
+    /// The `esds` check of an entry whose only child is an `esds` with this payload.
+    fn esds_ok(payload: &[u8]) -> bool {
+        let esds = boxed(b"esds", &[&[0u8; 4][..], payload].concat());
+        mp4a_esds(&mp4a(&esds)).is_some()
+    }
+
+    #[test]
+    fn mp4a_esds_rules() {
+        let lc = es(0, &[], 0x40, Some(&[0x12, 0x10]));
+        // AAC-LC, with an `SLConfigDescriptor` after it, and after another child.
+        assert!(esds_ok(&lc));
+        assert!(esds_ok(&[&lc[..], &desc(6, &[2])].concat()));
+        let btrt = boxed(b"btrt", &[0; 12]);
+        let esds = boxed(b"esds", &[&[0u8; 4][..], &lc].concat());
+        assert!(mp4a_esds(&mp4a(&[&btrt[..], &esds].concat())).is_some());
+        // An `esds` of size 0 runs to the end of the entry.
+        let open = [&[0u8, 0, 0, 0][..], b"esds", &[0; 4], &lc].concat();
+        assert!(mp4a_esds(&mp4a(&open)).is_some());
+        // A 4-byte size.
+        let dcd = lc.get(5..).unwrap();
+        assert!(esds_ok(
+            &[&[3, 0x80, 0x80, 0x80, lc[1]][..], &[0, 1, 0], dcd].concat()
+        ));
+        // Another object type needs no `DecoderSpecificInfo`.
+        assert!(esds_ok(&es(0, &[], 0x6b, None)));
+
+        // No `esds`; a child before it that is not a whole box; an entry too short.
+        assert!(mp4a_esds(&mp4a(&[])).is_none());
+        assert!(mp4a_esds(&mp4a(&btrt)).is_none());
+        assert!(mp4a_esds(&mp4a(&[&[0u8, 0, 0, 4][..], b"btrt", &esds].concat())).is_none());
+        assert!(mp4a_esds(&boxed(b"mp4a", &[0; 20])).is_none());
+        // No `ES_Descriptor`, no `DecoderConfigDescriptor`, no `DecoderSpecificInfo`.
+        assert!(!esds_ok(lc.get(2..).unwrap()));
+        assert!(!esds_ok(&desc(
+            3,
+            &[&[0, 1, 0][..], &desc(5, &[0x12, 0x10])].concat()
+        )));
+        assert!(!esds_ok(&es(0, &[], 0x40, None)));
+        // A size with the high bit set on all 4 bytes, or cut off.
+        assert!(!esds_ok(&[3, 0x80, 0x80, 0x80, 0x80, 0]));
+        assert!(!esds_ok(&[3, 0x80]));
+        // A size past the end of its parent.
+        let mut long = lc;
+        long[1] += 1;
+        assert!(!esds_ok(&long));
+
+        // `streamDependenceFlag`, `URL_Flag`, `OCRstreamFlag`: each with its bytes, all three
+        // together; each without them fails.
+        let lc_asc: &[u8] = &[0x12, 0x10];
+        assert!(esds_ok(&es(0x80, &[0, 2], 0x40, Some(lc_asc))));
+        assert!(esds_ok(&es(
+            0x40,
+            &[3, b'a', b'b', b'c'],
+            0x40,
+            Some(lc_asc)
+        )));
+        assert!(esds_ok(&es(0x20, &[0, 3], 0x40, Some(lc_asc))));
+        let all = [0, 2, 3, b'a', b'b', b'c', 0, 3];
+        assert!(esds_ok(&es(0xe0, &all, 0x40, Some(lc_asc))));
+        for flags in [0x80, 0x40, 0x20] {
+            assert!(!esds_ok(&es(flags, &[], 0x40, Some(lc_asc))));
+        }
+
+        // The escape: 31 takes 6 more bits (USAC, 42: 0xf9 0x40); one byte alone fails.
+        assert!(esds_ok(&es(0, &[], 0x40, Some(&[0xf9, 0x40]))));
+        assert!(!esds_ok(&es(0, &[], 0x40, Some(&[0xf9]))));
+        assert!(esds_ok(&es(0, &[], 0x40, Some(&[0xf0]))));
+        assert!(!esds_ok(&es(0, &[], 0x40, Some(&[]))));
+    }
+
     #[test]
     fn frame_budget() {
         // 4K 10-bit to 1080p: well within 128 MiB.
@@ -1645,6 +1829,11 @@ mod tests {
     /// A fragmented file of 40 samples 20 ticks apart at `ts` 600, in four fragments, made with
     /// the isobmff writer, for the reader tests.
     fn movie() -> Vec<u8> {
+        movie_first(20)
+    }
+
+    /// [`movie`] with a duration of `first` ticks for the first sample.
+    fn movie_first(first: u32) -> Vec<u8> {
         let mvhd = [&[0u8; 12][..], &600u32.to_be_bytes(), &[0; 84]].concat();
         let tkhd = [
             &[0u8, 0, 0, 3, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1][..],
@@ -1702,7 +1891,9 @@ mod tests {
             if i.is_multiple_of(10) && i > 0 {
                 w.cut().unwrap();
             }
-            w.push(1, key, &[0x12, 0x00, i]).unwrap();
+            let duration = if i == 0 { first } else { 20 };
+            w.push(1, WriteSample { duration, ..key }, &[0x12, 0x00, i])
+                .unwrap();
         }
         let (head, body) = w.finish().unwrap();
         [head, body].concat()
@@ -1809,7 +2000,7 @@ mod tests {
         // 40 frames 20 ticks apart at ts 600: 30 fps, every frame kept.
         let mut tl = Timeline::new(t, sh, &limits, &cancel, None, false).unwrap();
         let mut n = 0;
-        while let Some((p, keep)) = tl.next().unwrap() {
+        while let Some((_, p, keep)) = tl.next().unwrap() {
             assert_eq!(p, 20 * n);
             assert!(keep);
             n += 1;
@@ -1825,5 +2016,29 @@ mod tests {
         assert_eq!(want.kept.iter().filter(|&&k| k).count(), 40);
         let plan: Vec<i64> = (0..40).step_by(2).map(|i| 20 * i).collect();
         assert_eq!(kept, plan);
+    }
+
+    #[test]
+    fn output_order_by_decode_number() {
+        // The first sample lasts 0 ticks, so samples 1 and 2 both present at 0.
+        let file = movie_first(0);
+        let cancel = AtomicBool::new(false);
+        let limits = isobmff::Limits::default();
+        let cell = RefCell::new(Cursor::new(file));
+        let sh = Shared(&cell);
+        let m = isobmff::read_movie(sh, &limits, &cancel).unwrap();
+        let t = &m.tracks[0];
+        let mut tl = Timeline::new(t, sh, &limits, &cancel, None, false).unwrap();
+        for want in [(1u64, 0i64), (2, 0), (3, 20)] {
+            let (n, p, _) = tl.next().unwrap().unwrap();
+            assert_eq!((n, p), want);
+        }
+        // Pictures in decode order pair; the equal-time pair swapped is `OUTPUT_ORDER`.
+        let mut tl = Timeline::new(t, sh, &limits, &cancel, None, false).unwrap();
+        assert_eq!(tl.pair(1).map(|(p, _)| p), Ok(0));
+        assert_eq!(tl.pair(2).map(|(p, _)| p), Ok(0));
+        assert_eq!(tl.pair(3).map(|(p, _)| p), Ok(20));
+        let mut tl = Timeline::new(t, sh, &limits, &cancel, None, false).unwrap();
+        assert_eq!(tl.pair(2), Err(OUTPUT_ORDER));
     }
 }

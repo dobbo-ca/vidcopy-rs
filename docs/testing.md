@@ -145,6 +145,8 @@ information only: no score fails the job, only a measurement that cannot run.
 | `frame_budget` | `src/pipeline.rs` | 4K 10-bit to 1080p fits the frame share; a sample alone over it is `LimitExceeded` |
 | `shared_interleave` | `src/pipeline.rs` | two walks and sample reads on one shared reader match separate readers (a 40-sample fragmented file from the isobmff writer) |
 | `timeline_matches_plan` | `src/pipeline.rs` | the walk C keep or drop timeline equals `rate::plan` |
+| `output_order_by_decode_number` | `src/pipeline.rs` | two samples at the same presentation time come in decode order with their decode numbers; pictures tagged in that order pair, the pair swapped is `Timing("timing: output order")` |
+| `mp4a_esds_rules` | `src/pipeline.rs` | an AAC-LC `esds` passes, also after another child, of size 0, with a 4-byte descriptor size, and another object type without `DecoderSpecificInfo`; no `esds`, a child before it that is not a whole box, no tag 3, 4 or 5, a size of 5 bytes or cut off, and a size past its parent fail; each ES flag with its bytes passes and without them fails; the object type escape (31) needs its second byte |
 
 ## Generated cases
 

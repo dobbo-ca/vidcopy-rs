@@ -27,8 +27,9 @@ pub enum Unsupported {
     /// `i64`, presentation order more than 16 frames deeper than decode order, an end of the
     /// source before the last presentation time, or no edit list and an end at or before 0.
     /// The detail is `"timing"`, or for the byte-cap guards (`docs/cap.md`) `"timing: window
-    /// over 301 frames"` and `"timing: pts not increasing"`; isobmff's own `"timing..."` details
-    /// pass through.
+    /// over 301 frames"` and `"timing: pts not increasing"`, for a decoded picture out of
+    /// presentation order (equal times in decode order) `"timing: output order"`; isobmff's own
+    /// `"timing..."` details pass through.
     Timing(&'static str),
     /// No video track, or a video track with no samples.
     VideoTrackCount,
@@ -63,7 +64,8 @@ pub enum Unsupported {
     ApertureBox,
     /// A track other than one video track and audio tracks.
     TrackType,
-    /// An audio sample entry other than a plain `mp4a`.
+    /// An audio sample entry other than a plain `mp4a`, or one without an `esds` that reads
+    /// to the audio object type (`docs/pipeline.md`, Probe).
     AudioCodec,
     /// A sample table box the copy does not carry (`sdtp`, `padb`, `saiz` and the like).
     SampleTable,
