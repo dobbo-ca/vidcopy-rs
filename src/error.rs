@@ -6,7 +6,8 @@ pub enum Error {
     /// The source uses something this crate does not copy. The original is kept.
     Unsupported(Unsupported),
     /// A bad argument: a short side below 2, a short-side cap outside `16..=1080`, a chroma siting
-    /// outside H.273's `0..=5`, or a target size above the source's.
+    /// outside H.273's `0..=5`, a target size above the source's, or a `q` above 100 or an `r`
+    /// above 2 (`"params"`).
     Invalid(&'static str),
     /// A [`Limits`](crate::Limits) field would be passed, or the allocator refused.
     LimitExceeded,

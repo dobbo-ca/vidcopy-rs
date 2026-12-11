@@ -43,9 +43,9 @@ pub struct Params {
     pub short_side_cap: Option<u32>,
     /// Keep every frame instead of at most 30 per second.
     pub full_frame_rate: bool,
-    /// The AV1 quality, the top of the byte cap's ladder (`docs/cap.md`).
+    /// The AV1 quality (`0..=100`), the top of the byte cap's ladder (`docs/cap.md`).
     pub q: u8,
-    /// The gate retry number: the ladder starts at `q - 15r`.
+    /// The gate retry number (`0..=2`): the ladder starts at `q - 15r`.
     pub r: u32,
 }
 
