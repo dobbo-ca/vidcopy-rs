@@ -231,6 +231,8 @@ fn check(name: &str, size: (u32, u32), level: u8) -> Checked {
     for (s, &p) in samples.iter().zip(&want) {
         assert_eq!(s.cto, 0);
         assert!(s.sync);
+        // sample_depends_on 2, sample_is_depended_on 1, non-sync 0.
+        assert_eq!(s.flags, Some(0x0240_0000), "sample flags");
         assert_eq!(s.dts - samples[0].dts, p - want[0], "pts");
     }
 
@@ -404,6 +406,81 @@ fn refused() {
         let r = copy(&fixture(name), &cap360());
         assert_eq!(r.err(), Some(Error::Unsupported(code)), "{name}");
     }
+}
+
+/// The whole extent of the first `kind` child of the video sample entry of `file`, and the
+/// entry's.
+fn entry_child(file: &[u8], kind: &[u8; 4]) -> (usize, usize) {
+    let cancel = AtomicBool::new(false);
+    let lim = isobmff::Limits::default();
+    let m = isobmff::parse_movie(file, &lim, &cancel).unwrap();
+    let entry = m.video_track().unwrap().entries[0].range;
+    let kids = isobmff::children(Cursor::new(file), entry, &lim, &cancel).unwrap();
+    let (_, e) = kids.iter().find(|(c, _)| &c.0 == kind).expect("child");
+    (e.offset as usize, entry.offset as usize)
+}
+
+#[test]
+fn source_entry_disagrees() {
+    let _g = serial();
+    // The MOV `colr` is nclc (1, 1, 1), the MP4 one nclx (1, 1, 1, limited); the VUI is the same.
+    // Payload after the 8-byte header: colour type, primaries, transfer, matrix, nclx range.
+    let src = fixture("m4a.mov");
+    let (colr, entry) = entry_child(&src, b"colr");
+    assert_eq!(&src[colr + 8..colr + 12], b"nclc");
+    for at in [12, 14, 16] {
+        let mut f = src.clone();
+        f[colr + at + 1] = 9;
+        let r = copy(&f, &cap360());
+        assert_eq!(
+            r.err(),
+            Some(Error::Unsupported(Unsupported::Colour)),
+            "{at}"
+        );
+    }
+    // VisualSampleEntry width and height at 32 and 34 of the whole box: 1282 and 722.
+    for at in [32, 34] {
+        let mut f = src.clone();
+        f[entry + at + 1] = f[entry + at + 1].wrapping_add(2);
+        let r = copy(&f, &cap360());
+        assert_eq!(
+            r.err(),
+            Some(Error::Unsupported(Unsupported::SampleEntryBox)),
+            "{at}"
+        );
+    }
+    // hvcC payload (after the 8-byte header) bytes 1..13 against the SPS: x265 keyint=1 Main
+    // Intra, idc 4, flag[4] only, constraints from 0x9FA8. Setting flag[3], idc 4 to 1, or
+    // clearing the intra constraint bit (37) in the hvcC only, is SampleEntryBox.
+    let (hvcc, _) = entry_child(&src, b"hvcC");
+    assert_eq!(src[hvcc + 9], 0x04);
+    assert_eq!(src[hvcc + 10], 0x08);
+    assert_eq!(&src[hvcc + 14..hvcc + 16], [0x9F, 0xA8]);
+    for (at, byte) in [
+        (10, src[hvcc + 10] | 0x10),
+        (9, 1),
+        (15, src[hvcc + 15] & !0x20),
+    ] {
+        let mut f = src.clone();
+        f[hvcc + at] = byte;
+        let r = copy(&f, &cap360());
+        assert_eq!(
+            r.err(),
+            Some(Error::Unsupported(Unsupported::SampleEntryBox)),
+            "{at}"
+        );
+    }
+    let src = fixture("m4a_full.mp4");
+    let (colr, _) = entry_child(&src, b"colr");
+    assert_eq!(&src[colr + 8..colr + 12], b"nclx");
+    let mut f = src.clone();
+    f[colr + 18] |= 0x80;
+    let r = copy(&f, &cap360());
+    assert_eq!(
+        r.err(),
+        Some(Error::Unsupported(Unsupported::Colour)),
+        "full range"
+    );
 }
 
 #[test]

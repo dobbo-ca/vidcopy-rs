@@ -34,8 +34,9 @@ One reader serves every walk; nothing grows with the length of the source.
    scale (yuvscale), `min(8, max(1, T - d))` encode (av1).
 2. Probe: `read_movie`, then the checks of Probe (below). Each audio track is read by isobmff
    `CopiedTrack::read`, which refuses what it cannot copy (Errors, below), and the raw boxes by
-   `RawHead::read`. Then the sample entry children, the `hvcC` SPS (4:2:0, 8 or 10 bits, a VUI
-   with allowed colour codes, a short side in `16..=2160`).
+   `RawHead::read`. Then the sample entry children, the `hvcC` SPS (4:2:0, 8 or 10 bits, Main,
+   Main 10, Main Intra or Main 10 Intra, a VUI with allowed colour codes that the entry's `colr`
+   agrees with, the entry's width and height, a short side in `16..=2160`).
 3. Walk A, presentation order: `timing::end` and the rate classifier.
 4. Walk B, presentation order: `Keeper` gives the kept frames, `g_min` and `s_max`; then
    `scale::size`, av1 `choose_level` on the copy's size and kept timing, and `ByteCap` for that
@@ -56,9 +57,11 @@ One reader serves every walk; nothing grows with the length of the source.
    fragment, then the writer returns the head.
 
 Each sample's duration is the next kept `pts` minus its own; the last one ends at
-`timing::end`. Sample flags are `video_flags(true, true, true)` (every sample is a sync
-sample). The `av01` entry keeps `pasp`, `mdcv`, `clli`, `amve` whole; `clap` and the `tkhd`
-size are scaled exactly; `colr` is `nclx` from the VUI.
+`timing::end`. Sample flags are `video_flags(true, true, false)`, `0x0240_0000`: every sample
+is a sync sample that depends on no other (`sample_depends_on` 2) and may be depended on
+(`sample_is_depended_on` 1), since every frame is a key frame whose `refresh_frame_flags` is
+0xFF (AV1 5.9.2), so other samples may refer to it. The `av01` entry keeps `pasp`, `mdcv`,
+`clli`, `amve` whole; `clap` and the `tkhd` size are scaled exactly; `colr` is `nclx` from the VUI.
 
 Audio samples keep their bytes, durations and flags (`WriteSample::copy`); the `mp4a` entry,
 `hdlr` and `sgpd` boxes are copied byte for byte. The audio edit list is at most one offset edit
@@ -97,7 +100,11 @@ go where isobmff places them: top-level ones between `ftyp` and `moov`, `moov` c
 | `dvh1`, `dvhe` entry, a `dvcC`/`dvvC` child, or a NAL of type 62 or 63 in a sample (walk C) | `DolbyVision` |
 | an entry other than `hvc1`, `hev1` | `Codec` |
 | an entry child outside `hvcC colr pasp clap mdcv clli amve btrt fiel`, a repeated one, an ICC `colr`, an interlaced `fiel` | `SampleEntryBox` |
+| a video entry width or height other than the SPS size after the conformance window | `SampleEntryBox` |
 | colour codes outside primaries {1, 9}, transfer {1, 13, 14, 15, 18}, matrix {1, 9}; no VUI | `Colour` |
+| an `nclx` or `nclc` `colr` whose primaries, transfer or matrix differ from the VUI's, or an `nclx` full-range flag other than `video_full_range_flag` | `Colour` |
+| `hvcC` bytes 1..13 (ISO/IEC 14496-15 8.3.3.1: `general_profile_space`, `general_tier_flag` and `general_profile_idc` in byte 1, the compatibility flags in bytes 2..6, the 48 constraint flags in bytes 6..12, `general_level_idc` in byte 12) other than the SPS's | `SampleEntryBox` |
+| none of Main, Main 10 (H.265 A.3.2, A.3.3), Main Intra or Main 10 Intra (A.3.5, Table A.2) from the SPS: `general_profile_idc` 1 or flag[1], 2 or flag[2], or 4 or flag[4] with the constraint flags `max_12bit` to `one_picture_only` equal to the Main Intra or Main 10 Intra row (`lower_bit_rate` either); not 4:2:0; luma and chroma depths that differ or are not 8 or 10 | `ChromaOrDepth` |
 
 An absent chroma location counts as 0.
 
