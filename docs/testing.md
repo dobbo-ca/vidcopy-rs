@@ -66,7 +66,7 @@ the test prints `m4a steps: q85=N q70=N q55=N q40=N q25=N lowered=N` (and the sa
 ## Quality
 
 The `pipeline` job ends with the `quality` stage: `tests/fixtures/score.sh` scores the m4a copy
-(written by `m4a_all_intra` to `$VIDCOPY_OUT`) against its source with SSIMULACRA2 (libjxl
+(`m4a.av1.mp4`; every copy the pipeline tests check is written to `$VIDCOPY_OUT` as `<stem>.av1.mp4`) against its source with SSIMULACRA2 (libjxl
 v0.11.2, built in the `ssimulacra2` stage). The copy is decoded with ffmpeg's libdav1d; the
 source's even frames (the ones the copy keeps, 60 of each) are scaled to 640x360 with zscale
 Lanczos-3 (yuvscale's filter); both go to RGB by the same zscale call (BT.709, limited range).
