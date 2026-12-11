@@ -94,8 +94,8 @@ go where isobmff places them: top-level ones between `ftyp` and `moov`, `moov` c
 |---|---|
 | no video track, or more than one | `VideoTrackCount` |
 | a track other than video and audio (`soun`): timed metadata (`mebx`), time code, text; refused whole, whatever its boxes | `TrackType` |
-| an audio track isobmff does not copy (`CopiedTrack::read`) | by its error (Errors, below): `AudioCodec`, `SampleTable`, `EditList`, `Timing`, `ApertureBox`, `Container` |
-| an audio `mp4a` entry without an `esds` that reads: the first `esds` (ISO/IEC 14496-14 5.6) among the children after the 28 bytes of a version 0 entry, each child before it a whole box; after its version and flags an `ES_Descriptor` (tag 3, ISO/IEC 14496-1 7.2.6.5; sizes of 1 to 4 bytes of 7 bits, 8.3.3, within the parent) with `ES_ID`, the flags and the fields they announce (`streamDependenceFlag` 0x80: 2 bytes, `URL_Flag` 0x40: a length byte and the URL, `OCRstreamFlag` 0x20: 2 bytes), then a `DecoderConfigDescriptor` (tag 4, 7.2.6.6) of any object type; for MPEG-4 audio (0x40), after its 13 fixed bytes, a `DecoderSpecificInfo` (tag 5, 7.2.6.7) holding the audio object type (5 bits; 31 is the escape, 6 more bits, ISO/IEC 14496-3 1.6.2.1) | `AudioCodec` |
+| an audio track isobmff does not copy (`CopiedTrack::read`), including a QuickTime `mp4a` of version 1 or 2 that it cannot write as version 0 | by its error (Errors, below): `AudioCodec(detail)`, `SampleTable`, `EditList`, `Timing`, `ApertureBox`, `Container` |
+| an audio `mp4a` entry (as the copy carries it: version 0, a QuickTime entry rewritten) without an `esds` that reads: the first `esds` (ISO/IEC 14496-14 5.6) among the children after the 28 bytes of a version 0 entry, each child before it a whole box; after its version and flags an `ES_Descriptor` (tag 3, ISO/IEC 14496-1 7.2.6.5; sizes of 1 to 4 bytes of 7 bits, 8.3.3, within the parent) with `ES_ID`, the flags and the fields they announce (`streamDependenceFlag` 0x80: 2 bytes, `URL_Flag` 0x40: a length byte and the URL, `OCRstreamFlag` 0x20: 2 bytes), then a `DecoderConfigDescriptor` (tag 4, 7.2.6.6) of any object type; for MPEG-4 audio (0x40), after its 13 fixed bytes, a `DecoderSpecificInfo` (tag 5, 7.2.6.7) holding the audio object type (5 bits; 31 is the escape, 6 more bits, ISO/IEC 14496-3 1.6.2.1) | `AudioCodec("esds")` |
 | an audio track with `sdtp`, `padb`, `stdp`, `subs`, `stps`, `stsh`, `saiz` or `saio` (in its `stbl` or a `traf`), or a `traf` `sgpd` or `sbgp` (from `CopiedTrack::read`) | `SampleTable` |
 | `emsg`, `prft` | `PositionalBox` |
 | data after the last box | `Container` |
@@ -136,7 +136,7 @@ follows.
 | isobmff | `Unsupported("edit list")` | `Unsupported(EditList)` (a rate other than 1 is caught from the edits first: `EditListRate`) |
 | | `Unsupported("timing...")` | `Unsupported(Timing(detail))` |
 | | `Unsupported("tapt")` | `Unsupported(ApertureBox)` |
-| | `Unsupported` `"sample entry"`, `"sample entries"`, `"mp4a version"`, `"wave"` | `Unsupported(AudioCodec)` |
+| | `Unsupported` `"sample entry"`, `"sample entries"`, `"wave"`, or starting `"mp4a "` (`"mp4a version"`, `"mp4a size"`, `"mp4a vendor"`, `"mp4a rate"` and the like: a QuickTime entry the writer cannot write as version 0) | `Unsupported(AudioCodec(detail))`, the isobmff string |
 | | `Unsupported` `"sdtp"`, `"padb"`, `"stdp"`, `"subs"`, `"stps"`, `"stsh"`, `"saiz"`, `"saio"`, `"fragment sample groups"`, `"group index"` | `Unsupported(SampleTable)` |
 | | any other `Unsupported`; `UnknownFormat`, `NoMeta`, `NoMoov`, `NoSuchItem` | `Unsupported(Container)` |
 | | `LimitExceeded`, `OutOfMemory` | `LimitExceeded` |

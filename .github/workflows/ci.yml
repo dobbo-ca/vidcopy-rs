@@ -46,3 +46,26 @@ jobs:
           cache-to: ${{ github.event_name != 'pull_request' && 'type=gha,mode=max,scope=vidcopy-rs-pipeline' || '' }}
       - name: SSIMULACRA2 of the m4a copy
         run: cat quality/score.txt
+      - name: Files for the macos job
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with: { name: macos-files, path: quality/macos, retention-days: 7, if-no-files-found: error }
+  # The QuickTime AAC copies read with AVFoundation (tests/macos/check.swift): one audio track
+  # each, the same PCM as the source at the same times. The source formats as macOS reports them
+  # (afinfo) are information only.
+  macos:
+    needs: pipeline
+    runs-on: macos-26
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: { lfs: false, persist-credentials: false }
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with: { name: macos-files, path: files }
+      - name: macOS version and the audio formats
+        run: |
+          sw_vers
+          for f in files/aac*.mov files/raw*.mp4 files/aac*.av1.mp4; do afinfo "$f" || true; done
+      - name: AVFoundation check
+        run: |
+          swiftc -parse-as-library -O tests/macos/check.swift -o check
+          ./check files

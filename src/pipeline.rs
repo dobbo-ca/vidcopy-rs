@@ -68,7 +68,7 @@ const OUTPUT_COUNT: Error = Error::Unsupported(Unsupported::Timing("timing: outp
 const COLOUR: Error = Error::Unsupported(Unsupported::Colour);
 const CHROMA: Error = Error::Unsupported(Unsupported::ChromaOrDepth);
 const CODEC: Error = Error::Unsupported(Unsupported::Codec);
-const AUDIO: Error = Error::Unsupported(Unsupported::AudioCodec);
+const ESDS: Error = Error::Unsupported(Unsupported::AudioCodec("esds"));
 const ENTRY: Error = Error::Unsupported(Unsupported::SampleEntryBox);
 const APERTURE: Error = Error::Unsupported(Unsupported::ApertureBox);
 const CONTAINER: Error = Error::Unsupported(Unsupported::Container);
@@ -143,12 +143,8 @@ pub fn encode_av1<R: Read + Seek, W: Write>(
         .iter()
         .map(|t| {
             let c = CopiedTrack::read(&movie, t, sh, &demux, cancel)?;
-            // `CopiedTrack::read` took one `mp4a` entry, one whole box; the probe's 16 MiB
-            // raw cap bounds it.
-            let e = t.entries.first().ok_or(AUDIO)?;
-            let mut b = Vec::new();
-            read_into(&cell, e.range, &mut b)?;
-            mp4a_esds(&b).ok_or(AUDIO)?;
+            // The entry the copy carries, one whole `mp4a` box of version 0.
+            mp4a_esds(c.entry()).ok_or(ESDS)?;
             Ok(c)
         })
         .collect::<Result<Vec<_>, Error>>()?;
