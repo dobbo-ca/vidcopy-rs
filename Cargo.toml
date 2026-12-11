@@ -8,3 +8,9 @@ description = "Viewer copies of phone videos: frame-rate, timing and size rules,
 publish = false
 
 [dependencies]
+# The pipeline crates, pinned by rev. hevc and av1 pin an older isobmff rev of their own, so the
+# tree holds two isobmff copies; no isobmff type crosses a crate boundary.
+isobmff = { git = "https://github.com/dobbo-ca/isobmff-rs", rev = "94373446fb37b445f92840114f94f01c7db47f64" }
+hevc = { git = "https://github.com/dobbo-ca/hevc-rs", rev = "a1423c51b3ca86286a704b6c3671972ea2184fa1" }
+av1 = { git = "https://github.com/dobbo-ca/av1-rs", rev = "9c19055633e4a185453ecee4a42f106be7a1d881" }
+yuvscale = { git = "https://github.com/dobbo-ca/yuvscale-rs", rev = "06ed23623b91c7b71d3557f8c15af8a565249d81" }

@@ -1,9 +1,12 @@
-//! Viewer copies of phone videos. This version has the rules that need only timestamps and sizes:
+//! Viewer copies of phone videos. This version has the rules that need only timestamps and sizes,
+//! and the first pieces of the AV1 pipeline (`docs/pipeline.md`):
 //!
 //! - [`rate`]: the frame-rate class, the target rate and the kept frames (`docs/rate.md`).
 //! - [`timing`]: the end of the source, where the copy's last frame ends.
 //! - [`scale`]: the copy's luma size and its chroma siting.
-//! - [`cap`]: the byte cap of the all-intra AV1 copy (`docs/cap.md`).
+//! - [`cap`]: the byte cap of the all-intra AV1 copy (`docs/cap.md`) and the AV1 level table.
+//! - [`sei`]: HEVC SEI messages to AV1 metadata OBUs.
+//! - [`Params`], [`Limits`], [`Head`]: the types of the pipeline call.
 //!
 //! Everything is exact integer arithmetic; no floats appear in rate or timing code.
 #![deny(unsafe_code)]
@@ -24,9 +27,61 @@ pub mod cap;
 mod error;
 pub mod rate;
 pub mod scale;
+pub mod sei;
 pub mod timing;
 
 pub use error::{Error, Unsupported};
+
+/// What the copy is. Only the fields the AV1 copy reads; there is no full-quality option yet.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Params {
+    /// The largest short side of the copy (`16..=1080`); `None` keeps the source size.
+    pub short_side_cap: Option<u32>,
+    /// Keep every frame instead of at most 30 per second.
+    pub full_frame_rate: bool,
+    /// The AV1 quality, the top of the byte cap's ladder (`docs/cap.md`).
+    pub q: u8,
+    /// The gate retry number: the ladder starts at `q - 15r`.
+    pub r: u32,
+}
+
+impl Default for Params {
+    /// Short side at most 1080, at most 30 frames per second, quality 85, first try.
+    fn default() -> Self {
+        Self {
+            short_side_cap: Some(1080),
+            full_frame_rate: false,
+            q: 85,
+            r: 0,
+        }
+    }
+}
+
+/// The resource limits of one copy. Every crate of the pipeline gets its share.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Limits {
+    /// Bytes of working memory, all stages together.
+    pub max_alloc: usize,
+    /// Worker threads, all stages together.
+    pub max_threads: usize,
+    /// Fragments of the copy.
+    pub max_fragments: usize,
+}
+
+impl Default for Limits {
+    /// 1 GiB, the available parallelism (1 when unknown), 43,200 fragments (24 hours at 2 s).
+    fn default() -> Self {
+        Self {
+            max_alloc: 1 << 30,
+            max_threads: std::thread::available_parallelism().map_or(1, usize::from),
+            max_fragments: 43_200,
+        }
+    }
+}
+
+/// The head of a copy (`ftyp`, `moov`, `sidx`): the stored copy is the head followed by
+/// the body the pipeline wrote.
+pub type Head = Vec<u8>;
 
 /// Checked `i128` arithmetic for the timestamp rules. Every product in them fits `i128` for
 /// timestamps within `i64` and a `u32` timescale (`docs/rate.md`, Arithmetic), so these never fail
