@@ -81,12 +81,18 @@ go where isobmff places them: top-level ones between `ftyp` and `moov`, `moov` c
 | Share | `max_alloc` | Notes |
 |---|---|---|
 | demux | 64 MiB | each isobmff read call, its own 64 MiB; single boxes and audio samples read whole at most 1 MiB. What the copy holds throughout is not counted here: the raw boxes and audio entries and `hdlr`s are capped by the 16 MiB `MetadataSize` rule, the audio `sgpd` and `sbgp` copies only by their call's 64 MiB |
-| decode | 256 MiB | hevc, its DPB the only picture queue |
+| decode | 352 MiB | hevc, its DPB the only picture queue |
 | scale | 32 MiB | yuvscale |
 | frames | 128 MiB | vidcopy's buffers: one source picture, the copy picture (8 and 16 bit), the largest sample |
 | encode | 160 MiB | av1, one frame at a time |
 | mux | 32 MiB | isobmff writer, one 2 s fragment (audio included) |
-| total | 672 MiB | the least `max_alloc` a call accepts |
+| total | 768 MiB | the least `max_alloc` a call accepts |
+
+The decode share is for the largest stream of Level 5.1 or 5.2. hevc charges the pictures it
+keeps as references and the output copies that wait for their turn, at most
+`2 * MaxDpbSize` = 12 pictures together (H.265 A.4.2: 6 at the largest picture size). At
+4096x2176 and 10 bits, with the motion and block data, that is 323.0 MiB, plus the coded data of
+one picture. A source of Level 6 or above that needs more is `LimitExceeded`.
 
 ## Probe
 

@@ -861,3 +861,79 @@ fn peak_heap_does_not_grow_with_length() {
     // 240 kept frames at 30 fps from the first: cuts at 2, 4 and 6 s.
     assert_eq!(fragments(&file), 4);
 }
+
+/// One frame of 4096x2176 at 10 bits fits the 160 MiB encode share of `docs/pipeline.md` with
+/// the most threads the pipeline gives. The chroma follows the luma with a sign that differs
+/// between neighbour 8x8 blocks, and one chroma-from-luma block has one sign, so the encoder
+/// splits down to 8x8 and keeps the most block records. The peak heap shows that it did: without
+/// them it stays below 120 MiB.
+#[test]
+fn encode_share_at_4096x2176() {
+    let _g = serial();
+    let (w, h) = (4096usize, 2176usize);
+    let (cw, ch) = (w / 2, h / 2);
+    let mut x = 0x9e37_79b9_7f4a_7c15_u64;
+    let noise: Vec<u16> = (0..cw * ch)
+        .map(|_| {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            352 + (x % 320) as u16
+        })
+        .collect();
+    let luma: Vec<u16> = (0..w * h)
+        .map(|i| noise[i / w / 2 * cw + i % w / 2])
+        .collect();
+    let chroma = |odd: fn(usize, usize) -> bool| -> Vec<u16> {
+        noise
+            .iter()
+            .enumerate()
+            .map(|(i, &n)| {
+                if odd(i % cw / 4, i / cw / 4) {
+                    1024 - n
+                } else {
+                    n
+                }
+            })
+            .collect()
+    };
+    let u = chroma(|x, y| (x + y) & 1 == 1);
+    let v = chroma(|x, _| x & 1 == 1);
+    let img = av1::Image {
+        width: 4096,
+        height: 2176,
+        bit_depth: 10,
+        layout: av1::Layout::Yuv420,
+        planes: [&luma, &u, &v],
+        strides: [w, cw, cw],
+        color: av1::ColorInfo {
+            color_primaries: 1,
+            transfer_characteristics: 1,
+            matrix_coefficients: 1,
+            color_range: false,
+            chroma_sample_position: 1,
+        },
+    };
+    let opts = av1::EncodeOptions {
+        quality: 85,
+        speed: av1::Speed::Default,
+        still_picture: false,
+        video: Some(av1::VideoTiming {
+            timescale: 600,
+            min_gap: Some(20),
+            max_frames_per_second: 30,
+        }),
+    };
+    let lim = av1::Limits {
+        max_alloc: 160 << 20,
+        max_threads: 8,
+        ..av1::Limits::default()
+    };
+    let base = CURRENT.load(Ordering::Relaxed);
+    PEAK.store(base, Ordering::Relaxed);
+    let r = av1::encode_with_metadata(&img, &opts, &[], &lim, &AtomicBool::new(false));
+    let peak = PEAK.load(Ordering::Relaxed).saturating_sub(base);
+    let bytes = r.unwrap().sample().len();
+    eprintln!("4096x2176 encode: peak heap {peak} B, sample {bytes} B");
+    assert!((120 << 20..=160 << 20).contains(&peak), "peak {peak} B");
+}
