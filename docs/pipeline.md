@@ -164,6 +164,10 @@ picture.
 | 4 (ITU-T T.35) starting `B5 00 3B` (Dolby Vision) | `Unsupported(DolbyVision)` |
 | anything else, including other T.35 (HDR10+), 45 (frame packing) and the multi-layer types | `Unsupported(Sei)` |
 
+An SEI NAL unit that is not whole `sei_message()`s followed by exactly the 0x80 trailing byte
+is also `Unsupported(Sei)`: the decoder runs with `strict_sei`, so the copy never drops the
+messages after the fault.
+
 The time code goes into the private type only: av1-rs does not write `metadata_type` 5
 (timecode), whose payload is bit-packed.
 

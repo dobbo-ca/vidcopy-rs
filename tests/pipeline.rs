@@ -408,6 +408,33 @@ fn refused() {
     }
 }
 
+#[test]
+fn malformed_sei_refused() {
+    let _g = serial();
+    // x265's user data unregistered SEI: prefix SEI NAL header 4E 01, payloadType 5. Each copy
+    // (in the hvcC with a 2-byte length, in a sample with a 4-byte one) ends with the 0x80
+    // trailing byte; 0x81 leaves the messages without exactly rbsp_trailing_bits.
+    let mut f = fixture("m4a.mov");
+    let mut patched = 0;
+    for p in 4..f.len().saturating_sub(3) {
+        if f[p..p + 3] != [0x4E, 0x01, 0x05] {
+            continue;
+        }
+        let len2 = usize::from(u16::from_be_bytes([f[p - 2], f[p - 1]]));
+        let len4 = u32::from_be_bytes([f[p - 4], f[p - 3], f[p - 2], f[p - 1]]) as usize;
+        for len in [len2, len4] {
+            if len > 3 && f.get(p + len - 1) == Some(&0x80) {
+                f[p + len - 1] = 0x81;
+                patched += 1;
+                break;
+            }
+        }
+    }
+    assert!(patched > 0);
+    let r = copy(&f, &cap360());
+    assert_eq!(r.err(), Some(Error::Unsupported(Unsupported::Sei)));
+}
+
 /// The whole extent of the first `kind` child of the video sample entry of `file`, and the
 /// entry's.
 fn entry_child(file: &[u8], kind: &[u8; 4]) -> (usize, usize) {
