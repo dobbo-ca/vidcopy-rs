@@ -18,7 +18,7 @@ tree holds one isobmff copy and a demux fix reaches every crate at once.
 
 | Type | Fields | Default |
 |---|---|---|
-| `Params` | `short_side_cap: Option<u32>`, `full_frame_rate: bool`, `q: u8`, `r: u32` | `Some(1080)`, `false`, 85, 0 |
+| `Params` | `short_side_cap: Option<u32>`, `full_frame_rate: bool`, `q: u8` (`0..=100`), `r: u32` (`0..=2`) | `Some(1080)`, `false`, 85, 0 |
 | `Limits` | `max_alloc: usize`, `max_threads: usize`, `max_fragments: usize` | 1 GiB, the available parallelism (1 when unknown), 43,200 |
 | `Head` | `Vec<u8>`: the `ftyp`, `moov` and `sidx` of the copy | - |
 
@@ -29,8 +29,9 @@ the AV1 copy reads; there is no full-quality option until one is defined.
 
 One reader serves every walk; nothing grows with the length of the source.
 
-1. Budget and threads. `limits.max_alloc` below the shares' total is `LimitExceeded` before
-   anything is read. With `T = limits.max_threads`: `d = max(1, T/4)` threads decode (hevc) and
+1. Parameters, budget and threads. A `q` above 100 or an `r` above 2 is `Invalid("params")`,
+   then `limits.max_alloc` below the shares' total is `LimitExceeded`, both before anything is
+   read. With `T = limits.max_threads`: `d = max(1, T/4)` threads decode (hevc) and
    scale (yuvscale), `min(8, max(1, T - d))` encode (av1).
 2. Probe: `read_movie`, then the checks of Probe (below). Each audio track is read by isobmff
    `CopiedTrack::read`, which refuses what it cannot copy (Errors, below), and the raw boxes by

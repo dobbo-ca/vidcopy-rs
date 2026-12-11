@@ -84,6 +84,8 @@ const WRITER: Error = Error::Malformed("writer");
 /// (`RawHead`); one it cannot place, a `tref`, or a `meta` whose `iloc` may point at file
 /// offsets is `Container`. A video `tapt` is scaled with the picture.
 ///
+/// A `q` above 100 or an `r` above 2 is `Invalid("params")` before anything is read.
+///
 /// Memory is bounded by the `max_alloc` shares of `docs/pipeline.md` (672 MiB together; a
 /// smaller `limits.max_alloc` is `LimitExceeded` before anything is read). Threads: a quarter
 /// of `limits.max_threads` (at least 1) decode and scale, and up to 8 of the rest encode. The
@@ -99,6 +101,9 @@ pub fn encode_av1<R: Read + Seek, W: Write>(
     limits: &Limits,
     cancel: &AtomicBool,
 ) -> Result<Head, Error> {
+    if params.q > 100 || params.r > 2 {
+        return Err(Error::Invalid("params"));
+    }
     check_budget(limits.max_alloc)?;
     let (d, e) = threads(limits.max_threads);
     let demux = isobmff::Limits {
@@ -1291,6 +1296,31 @@ mod tests {
         assert_eq!(check_budget((672 << 20) - 1), Err(Error::LimitExceeded));
         assert_eq!(check_budget(671 << 20), Err(Error::LimitExceeded));
         assert_eq!(check_budget(usize::MAX), Ok(()));
+    }
+
+    #[test]
+    fn params_range() {
+        let cancel = AtomicBool::new(false);
+        let run = |q: u8, r: u32| {
+            let p = Params {
+                q,
+                r,
+                ..Params::default()
+            };
+            encode_av1(
+                Cursor::new(&[0u8; 0][..]),
+                Vec::new(),
+                &p,
+                &Limits::default(),
+                &cancel,
+            )
+            .err()
+        };
+        let bad = Some(Error::Invalid("params"));
+        assert_eq!(run(101, 0), bad);
+        assert_eq!(run(85, 3), bad);
+        // 100 and 2 pass the check; the empty source then fails elsewhere.
+        assert_ne!(run(100, 2), bad);
     }
 
     #[test]
