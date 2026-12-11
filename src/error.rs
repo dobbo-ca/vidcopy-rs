@@ -32,7 +32,8 @@ pub enum Unsupported {
     /// No video track, or a video track with no samples.
     VideoTrackCount,
     /// An AV1 copy frame fits neither the level's bitrate cap nor its compressed-size bound at
-    /// any step of the quality ladder (`docs/cap.md`).
+    /// any step of the quality ladder, or the fallback step no longer fits when encoded again
+    /// (`docs/cap.md`).
     RateCap,
     /// An SEI message the copy does not carry (`docs/pipeline.md`).
     Sei,

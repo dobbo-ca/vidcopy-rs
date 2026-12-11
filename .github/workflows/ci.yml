@@ -25,8 +25,9 @@ jobs:
           outputs: type=cacheonly
           cache-from: type=gha,scope=vidcopy-rs-test
           cache-to: ${{ github.event_name != 'pull_request' && 'type=gha,mode=max,scope=vidcopy-rs-test' || '' }}
-  # The synthetic fixtures (tests/fixtures/make.sh, checked against SHA256SUMS) and the pipeline
-  # tests over them, in release.
+  # The synthetic fixtures (tests/fixtures/make.sh, checked against SHA256SUMS), the pipeline
+  # tests over them, in release, and the SSIMULACRA2 of the m4a copy (tests/fixtures/score.sh,
+  # information only), printed from the build output.
   pipeline:
     runs-on: ubuntu-24.04
     timeout-minutes: 60
@@ -38,8 +39,10 @@ jobs:
         with:
           context: .
           file: .github/ci/Dockerfile
-          target: pipeline
+          target: quality-report
           push: false
-          outputs: type=cacheonly
+          outputs: type=local,dest=quality
           cache-from: type=gha,scope=vidcopy-rs-pipeline
           cache-to: ${{ github.event_name != 'pull_request' && 'type=gha,mode=max,scope=vidcopy-rs-pipeline' || '' }}
+      - name: SSIMULACRA2 of the m4a copy
+        run: cat quality/score.txt

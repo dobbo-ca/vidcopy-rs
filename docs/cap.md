@@ -32,9 +32,19 @@ Frame `f` fits when all of these hold, in `u128` checked arithmetic:
 ## Ladder
 
 Each frame is encoded at `s`, `s - 15`, `s - 30`, `s - 45`, `s - 60` (saturating at 0), with
-`s = q - 15r` (saturating at 0), until one fits; that one is kept and the next frame starts again
-at `s`. A quality equal to the previous step (after saturation) is not encoded again, so `q` 10
-asks 10 then 0. If no step fits the result is `Unsupported(RateCap)`.
+`s = q - 15r` (saturating at 0), until one fits and is within the frame's share:
+`8 * B_f * ts <= cap_kbps * 1000 * Δ_t` (`u128` checked; always true when `Δ_t` is `None`). That
+one is kept and the next frame starts again at `s`. A quality equal to the previous step (after
+saturation) is not encoded again, so `q` 10 asks 10 then 0.
+
+The share rule exists because a greedy per-frame ladder can fill the window: at 640x360 30 fps
+and 3 Mbps the share is 12,500 bytes, and 29 frames of 12,900 bytes leave 900 bytes of the
+375,000, so no step of frame 30 fits. Keeping each frame within its share leaves room for the
+next one.
+
+If no step is within the share, the first step that fits is kept. When it was not the last step
+encoded, it is encoded again (so the kept frame is the last `encode` call) and must still fit. If
+no step fits, or the second encode does not, the result is `Unsupported(RateCap)`.
 
 `push` returns the kept quality; the kept frame is the one from the last `encode` call.
 `lowered()` counts the frames kept at a quality other than `q` (so at a `base_q_idx` other than

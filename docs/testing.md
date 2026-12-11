@@ -3,9 +3,10 @@
 CI (`.github/workflows/ci.yml`) has two jobs on GitHub-hosted `ubuntu-24.04` runners, both
 built from `.github/ci/Dockerfile`. `test`: `cargo fmt --check`, `cargo clippy --all-targets
 --all-features -- -D warnings` and `cargo test`. `pipeline`: the fixtures and the pipeline tests
-(Fixtures, below). Non-test code also denies `unwrap`, `expect`, `panic`, unchecked indexing and
-unchecked arithmetic (`src/lib.rs`). The git dependencies are fetched in their own image layer
-(`cargo fetch --locked`); every check after it runs offline.
+(Fixtures, below) and the SSIMULACRA2 of the m4a copy (Quality, below). Non-test code also
+denies `unwrap`, `expect`, `panic`, unchecked indexing and unchecked arithmetic (`src/lib.rs`).
+The git dependencies are fetched in their own image layer (`cargo fetch --locked`); every check
+after it runs offline.
 
 ## Fixtures
 
@@ -37,7 +38,22 @@ fragmented `av01` track; its sample count is the kept count of `rate::plan` over
 1; every sample starts with the same sequence header and decodes with av1 to one 640x360 key
 frame; the user data unregistered SEI is present as private metadata (type 6); the HDR copy has
 the MDCV and CLL bytes on every frame. The negative fixtures give their codes, and a
-`max_alloc` below 672 MiB is `LimitExceeded` with nothing written.
+`max_alloc` below 672 MiB is `LimitExceeded` with nothing written. For `m4.mov` and `m4a.mov`
+every frame's `base_q_idx` (read from the frame header, which av1 does not expose) must be one
+of the five ladder steps at `q` 85 (av1's map `255 - 210 * q / 85`: 45, 83, 120, 157, 194), and
+the test prints `m4a steps: q85=N q70=N q55=N q40=N q25=N lowered=N` (and the same for `m4`).
+
+## Quality
+
+The `pipeline` job ends with the `quality` stage: `tests/fixtures/score.sh` scores the m4a copy
+(written by `m4a_all_intra` to `$VIDCOPY_OUT`) against its source with SSIMULACRA2 (libjxl
+v0.11.2, built in the `ssimulacra2` stage). The copy is decoded with ffmpeg's libdav1d; the
+source's even frames (the ones the copy keeps, 60 of each) are scaled to 640x360 with zscale
+Lanczos-3 (yuvscale's filter); both go to RGB by the same zscale call (BT.709, limited range).
+The job log shows one score per frame and `m4a ssimulacra2: min=X p1=Y mean=Z frames=N` (`p1`
+the value at index `floor(0.01 * (N - 1))` of the sorted scores, so the minimum at 60 frames).
+The proposed floors are a minimum frame of at least 60 and `p1` at least 70. The measurement is
+information only: no score fails the job, only a measurement that cannot run.
 
 ## Unit tests
 
@@ -62,6 +78,12 @@ the MDCV and CLL bytes on every frame. The negative fixtures give their codes, a
 | `window_375000` | `src/cap.rs` | 3 Mbps: a window of exactly 375,000 bytes passes, 375,001 fails; a sample at exactly `p(f) - ts` is outside, one tick later inside |
 | `window_187500` | `src/cap.rs` | AV1 2.0, 1.5 Mbps (`cap_kbps` 1500): a window of exactly 187,500 bytes passes, 187,501 fails |
 | `ladder` | `src/cap.rs` | step 2 kept when steps 0-1 fail and the next frame restarts at `q`; all five fail is `RateCap`; `q` 10 asks 10 then 0; retry 1 starts at `q - 15` and counts as lowered |
+| `share_cfr` | `src/cap.rs` | 640x360 at 30 fps, 3 Mbps: frames of 12,900 B at `q` and 9,200 B below keep 60 frames at the second step and the window never passes 375,000 (the greedy rule failed frame 30) |
+| `share_fallback` | `src/cap.rs` | no step within the share: the first that fits is kept and encoded again when it was not the last call; no second encode when it was; a second encode that no longer fits is `RateCap` |
+| `share_skipped_without_delta` | `src/cap.rs` | without a gap the share is not checked; with one the same frame walks the ladder and falls back |
+| `share_m4a_trace` | `src/cap.rs` | the CI trace at `ts` 15360, `Δ` 512 (share 12,500 B): without the share 29 frames of 12,900 B (374,100 B) leave no step of frame 30 (q85 12,594 B, q25 3,427 B) inside 375,000; with it 60 frames at 12,900 B (q85) and 9,203 B (q70) all keep q70, the window peaks at 30 x 9,203 = 276,090 B, `lowered` 60 |
+| `share_fallback_golden` | `src/cap.rs` | `ts` 15360, `Δ` 512, every step 13,000 B or more: q85 (20,000 B) kept after calls 85, 70, 55, 40, 25, 85; window 20,000 B, `lowered` 0 |
+| `share_vfr` | `src/cap.rs` | `ts` 600, gaps 15, 25, 10 for 91 frames, q70 exactly at the share `625 * Δ` and q85 twice it: q70 every frame; the window, recomputed in the test, is 375,000 B exactly from frame 35 and 371,875 B at the last frame (previous gap); q70 one byte over its share goes to q55 |
 | `single_frame` | `src/cap.rs` | no gap: only `5U >= 4B` (`B` 540,000 passes, 540,001 fails); the same frame with a gap fails |
 | `errors` | `src/cap.rs` | `ts = 0`, a repeated or decreasing `pts`, a 302nd frame in one second (`Timing`), and `encode`'s own error |
 | `av1_levels` | `src/cap.rs` | every row of the level table in [pipeline.md](pipeline.md); reserved indices and 5.2 and above are `LevelLimit`; the display rates of the design rows (640x360 at 30 and 60, 1080p at 60, 120 and 240) fit their levels |

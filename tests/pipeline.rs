@@ -77,8 +77,69 @@ fn first_obu(s: &[u8]) -> &[u8] {
     &s[..i + size]
 }
 
-/// Copies `name`, checks the structure and returns the decoded frames.
-fn check(name: &str, size: (u32, u32), level: u8) -> Vec<av1::Frame> {
+/// `base_q_idx` of a copy sample. av1 has no API for it, so the frame header is read: av1's
+/// encoder writes a shown key frame of a 640x360 sequence (not reduced, no screen content
+/// tools, order hints or superres, one 64x64-superblock tile) as `show_existing_frame` 0,
+/// `frame_type` 0, `show_frame` 1, `disable_cdf_update` 0, `frame_size_override_flag` 0,
+/// `render_and_frame_size_different` 0, `disable_frame_end_update_cdf` 1 (`0x11`), then
+/// `tile_info` as `uniform_tile_spacing_flag` 1 and two 0 increments (`100`), then the 8 bits of
+/// `base_q_idx` (av1 `src/enc/headers.rs`).
+fn base_q_idx(s: &[u8]) -> u8 {
+    let mut i = 0;
+    loop {
+        let header = s[i];
+        assert_eq!(header & 0x02, 0x02, "OBU without size field");
+        let (mut size, mut shift) = (0usize, 0);
+        // The header byte, and the extension byte when there is one.
+        i += 1 + usize::from(header & 0x04 != 0);
+        loop {
+            let b = s[i];
+            size |= usize::from(b & 0x7f) << shift;
+            shift += 7;
+            i += 1;
+            if b & 0x80 == 0 {
+                break;
+            }
+        }
+        // OBU_FRAME_HEADER (3) or OBU_FRAME (6).
+        if matches!((header >> 3) & 0x0f, 3 | 6) {
+            let h = &s[i..i + size];
+            assert_eq!((h[0], h[1] >> 5), (0x11, 0b100), "frame header prefix");
+            return (h[1] << 3) | (h[2] >> 5);
+        }
+        i += size;
+    }
+}
+
+/// The quality steps of an 8-bit 4:2:0 copy at `q` 85 and their `base_q_idx`: av1's
+/// `255 - (255 - 45) * q / 85` (`src/enc/api.rs`): 85 -> 255 - 210 = 45; 70 -> 255 - 14,700 / 85
+/// = 255 - 172 = 83; 55 -> 255 - 11,550 / 85 = 255 - 135 = 120; 40 -> 255 - 8,400 / 85 = 255 -
+/// 98 = 157; 25 -> 255 - 5,250 / 85 = 255 - 61 = 194.
+const STEPS: [(u8, u8); 5] = [(85, 45), (70, 83), (55, 120), (40, 157), (25, 194)];
+
+/// Prints the step histogram of a copy; every frame is at one of the five steps.
+fn steps(name: &str, q_idx: &[u8]) {
+    let mut line = format!("{name} steps:");
+    for (q, idx) in STEPS {
+        let n = q_idx.iter().filter(|&&v| v == idx).count();
+        line += &format!(" q{q}={n}");
+    }
+    let lowered = q_idx.iter().filter(|&&v| v != STEPS[0].1).count();
+    eprintln!("{line} lowered={lowered}");
+    for (f, v) in q_idx.iter().enumerate() {
+        assert!(
+            STEPS.iter().any(|&(_, idx)| idx == *v),
+            "frame {f}: base_q_idx {v}"
+        );
+    }
+}
+
+/// The decoded frames, each frame's `base_q_idx` and the copy.
+type Checked = (Vec<av1::Frame>, Vec<u8>, Vec<u8>);
+
+/// Copies `name`, checks the structure and returns the decoded frames, each frame's
+/// `base_q_idx` and the copy.
+fn check(name: &str, size: (u32, u32), level: u8) -> Checked {
     let src = fixture(name);
     let params = cap360();
     let want = kept(&src, &params);
@@ -113,8 +174,10 @@ fn check(name: &str, size: (u32, u32), level: u8) -> Vec<av1::Frame> {
     let mut dec = av1::Decoder::new(av1::Options::default(), av1::Limits::default());
     let mut seq: Option<Vec<u8>> = None;
     let mut frames = Vec::new();
+    let mut q_idx = Vec::new();
     for s in &samples {
         let data = &file[s.range.offset as usize..][..s.range.length as usize];
+        q_idx.push(base_q_idx(data));
         let head = first_obu(data).to_vec();
         assert_eq!(
             *seq.get_or_insert_with(|| head.clone()),
@@ -130,7 +193,7 @@ fn check(name: &str, size: (u32, u32), level: u8) -> Vec<av1::Frame> {
         assert_eq!(f.frame_type, 0, "key frame");
         frames.push(f);
     }
-    frames
+    (frames, q_idx, file)
 }
 
 /// x265's user data unregistered SEI (its version string), carried as private metadata `[5] ++`.
@@ -143,25 +206,33 @@ fn has_udu(f: &av1::Frame) -> bool {
 #[test]
 fn m4_inter_with_b_frames() {
     // 1280x720 at 60 to 640x360 at 30: AV1 level 2.1.
-    let frames = check("m4.mov", (640, 360), 1);
+    let (frames, q_idx, _) = check("m4.mov", (640, 360), 1);
     assert_eq!(frames.len(), 60);
     assert!(has_udu(&frames[0]));
     assert_eq!(frames[0].color.color_primaries, 1);
     assert_eq!(frames[0].color.transfer_characteristics, 1);
     assert_eq!(frames[0].bit_depth, 8);
+    steps("m4", &q_idx);
 }
 
 #[test]
 fn m4a_all_intra() {
-    let frames = check("m4a.mov", (640, 360), 1);
+    let (frames, q_idx, file) = check("m4a.mov", (640, 360), 1);
     assert_eq!(frames.len(), 60);
     assert!(has_udu(&frames[0]));
+    steps("m4a", &q_idx);
+    // The copy for the SSIMULACRA2 measurement (tests/fixtures/score.sh).
+    if let Some(dir) = std::env::var_os("VIDCOPY_OUT") {
+        let dir = PathBuf::from(dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("m4a.av1.mp4"), file).unwrap();
+    }
 }
 
 #[test]
 fn hdr_hlg_metadata_on_every_frame() {
     // 640x360 at 30 at cap 360: identity size, 10 bits, every frame kept.
-    let frames = check("hdr.mov", (640, 360), 1);
+    let (frames, ..) = check("hdr.mov", (640, 360), 1);
     assert_eq!(frames.len(), 30);
     // The BT.2020 1000/0.005 cd/m2 vector of docs/pipeline.md, and max-cll 1000,400.
     let mdcv: Vec<u8> = [46399u16, 19137, 11141, 52232, 8585, 3015, 20493, 21561]
