@@ -150,6 +150,13 @@ impl ByteCap {
             }
             prev = Some(quality);
             let e = encode(quality)?;
+            #[cfg(feature = "fixtures")]
+            eprintln!(
+                "TRACE pts={pts} q={quality} b={} win={} n={} d={delta:?}",
+                e.sample_bytes,
+                self.sum,
+                self.window.len()
+            );
             if self.fits(e, delta)? {
                 self.window.push_back((pts, e.sample_bytes));
                 self.sum = self
