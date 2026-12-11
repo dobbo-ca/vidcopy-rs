@@ -34,10 +34,11 @@ One reader serves every walk; nothing grows with the length of the source.
    read. With `T = limits.max_threads`: `d = max(1, T/4)` threads decode (hevc) and
    scale (yuvscale), `min(8, max(1, T - d))` encode (av1).
 2. Probe: `read_movie`, then the checks of Probe (below). Each audio track is read by isobmff
-   `CopiedTrack::read`, which refuses what it cannot copy (Errors, below), and the raw boxes by
-   `RawHead::read`. Then the sample entry children, the `hvcC` SPS (4:2:0, 8 or 10 bits, Main,
-   Main 10, Main Intra or Main 10 Intra, a VUI with allowed colour codes that the entry's `colr`
-   agrees with, the entry's width and height, a short side in `16..=2160`).
+   `CopiedTrack::read`, which refuses what it cannot copy (Errors, below), then its `esds` is
+   read (Probe, below), and the raw boxes by `RawHead::read`. Then the sample entry children,
+   the `hvcC` SPS (4:2:0, 8 or 10 bits, Main, Main 10, Main Intra or Main 10 Intra, a VUI with
+   allowed colour codes that the entry's `colr` agrees with, the entry's width and height, a
+   short side in `16..=2160`).
 3. Walk A, presentation order: `timing::end` and the rate classifier.
 4. Walk B, presentation order: `Keeper` gives the kept frames, `g_min` and `s_max`; then
    `scale::size`, av1 `choose_level` on the copy's size and kept timing, and `ByteCap` for that
@@ -45,10 +46,13 @@ One reader serves every walk; nothing grows with the length of the source.
 5. Edit list through isobmff `copy_edits` (a rate other than 1 is `EditListRate`); the copy's
    first frame starts at the first kept `pts` plus its shift. The video `tapt`, when there is
    one, is isobmff `TrackAperture::read`, scaled by the coded sizes (`TrackAperture::scaled`).
-6. Walk C, decode order: each sample goes to the hevc decoder; each output picture is checked
-   against a third walk of the presentation times (order, size, depth, colour codes equal to the
-   `hvcC` VUI), its SEI updates the `sei` state, and a dropped picture stops there. A kept one is
-   scaled (none when size and siting are unchanged), encoded all-intra by av1 inside
+6. Walk C, decode order: each sample goes to the hevc decoder, tagged with its decode number;
+   each output picture is checked against a third walk of the presentation times (order, size,
+   depth, colour codes equal to the `hvcC` VUI). Order: the k-th output picture must carry the
+   decode number of the k-th sample in presentation order (equal times in decode order), or
+   `Timing("timing: output order")`, equal times included. Its SEI updates the `sei` state,
+   and a dropped picture stops there. A kept one is scaled (none when size and siting are
+   unchanged), encoded all-intra by av1 inside
    `ByteCap::push` with its metadata OBUs, and pushed to isobmff `MovieWriter`. A fragment is cut
    when `floor((pts - p0) / 2 ts)` changes, `p0` the first kept `pts`. Before the cut, every
    audio sample whose decode time is before the new fragment's first `pts` (each in its own
@@ -89,6 +93,7 @@ go where isobmff places them: top-level ones between `ftyp` and `moov`, `moov` c
 | no video track, or more than one | `VideoTrackCount` |
 | a track other than video and audio (`soun`): timed metadata (`mebx`), time code, text; refused whole, whatever its boxes | `TrackType` |
 | an audio track isobmff does not copy (`CopiedTrack::read`) | by its error (Errors, below): `AudioCodec`, `SampleTable`, `EditList`, `Timing`, `ApertureBox`, `Container` |
+| an audio `mp4a` entry without an `esds` that reads: the first `esds` (ISO/IEC 14496-14 5.6) among the children after the 28 bytes of a version 0 entry, each child before it a whole box; after its version and flags an `ES_Descriptor` (tag 3, ISO/IEC 14496-1 7.2.6.5; sizes of 1 to 4 bytes of 7 bits, 8.3.3, within the parent) with `ES_ID`, the flags and the fields they announce (`streamDependenceFlag` 0x80: 2 bytes, `URL_Flag` 0x40: a length byte and the URL, `OCRstreamFlag` 0x20: 2 bytes), then a `DecoderConfigDescriptor` (tag 4, 7.2.6.6) of any object type; for MPEG-4 audio (0x40), after its 13 fixed bytes, a `DecoderSpecificInfo` (tag 5, 7.2.6.7) holding the audio object type (5 bits; 31 is the escape, 6 more bits, ISO/IEC 14496-3 1.6.2.1) | `AudioCodec` |
 | an audio track with `sdtp`, `padb`, `stdp`, `subs`, `stps`, `stsh`, `saiz` or `saio` (in its `stbl` or a `traf`), or a `traf` `sgpd` or `sbgp` (from `CopiedTrack::read`) | `SampleTable` |
 | `emsg`, `prft` | `PositionalBox` |
 | data after the last box | `Container` |
