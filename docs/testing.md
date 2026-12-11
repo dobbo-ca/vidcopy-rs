@@ -97,9 +97,11 @@ control, an ISO source), `aac_v1`, `aac_late`, `aac6_v1` and `aac6_v2`, the copy
 audio track with the source's channels at 48 kHz, and `AVAssetReader` decodes source and copy to
 32-bit float PCM (stereo or `MPEG_5_1_D`, each buffer placed by its output time). From the first
 frame that is not silent (a reader can fill an empty edit with silence), the PCM must be the same
-at the same time to the same end, at the same distance from the first video sample. In the AAC
-fixtures every channel has its own tone, so the copy must also carry the right tone on every
-speaker (Goertzel). If the source decodes in another channel order, the check names the order.
+at the same time to the same end, at the same distance from the first video sample. Both are read
+to the same explicit layout, so a channel order difference is a speaker difference: the copy
+must play every sound on the speaker the source plays it on, as macOS plays the source today.
+In the AAC fixtures every channel has its own tone, so a failure names the tone on each speaker
+(Goertzel).
 `sw_vers`, `afinfo` of the AAC sources, the copies and the raw files, and how AVFoundation reads
 the raw files (`raw_v1.mp4`, `raw6_v1.mp4`, `raw6_v2.mp4`: a QuickTime entry kept under an ISO
 brand) are information only.
