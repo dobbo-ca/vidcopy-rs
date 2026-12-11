@@ -1,0 +1,329 @@
+//! The byte cap of the all-intra AV1 copy (`docs/cap.md`): the bitrate cap over a sliding 1 s
+//! window and the compressed-size bound, held per frame by a fixed quality ladder.
+//!
+//! No encoder dependency: the caller passes the level numbers and an `encode(quality)` closure.
+
+use std::collections::VecDeque;
+
+use crate::arith::sub;
+use crate::{Error, Unsupported};
+
+const TIMING: Error = Error::Unsupported(Unsupported::Timing);
+const RATE_CAP: Error = Error::Unsupported(Unsupported::RateCap);
+
+/// Window entries, the frame being checked included: the rate plan's `s_max` cap. Every level
+/// rejects more than 300.
+const WINDOW_CAP: usize = 301;
+
+/// Ladder steps (`q`, `q - 15`, ..., `q - 60`) and the step size.
+const STEPS: u8 = 5;
+const STEP: u8 = 15;
+
+/// The numbers of the chosen AV1 level (Main tier).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Level {
+    /// The bitrate cap in kbps (1000 bits per second): `MainMbps` x 1000 (1500 at 2.0), or for
+    /// a Dolby Vision source the lower of that and the DV level's main-tier limit.
+    pub cap_kbps: u32,
+    /// `MainCR`: 2 up to 3.1, 4 at 4.x, 6 at 5.0, 8 from 5.1.
+    pub main_cr: u32,
+    /// `MaxDisplayRate`, luma samples per second.
+    pub max_display_rate: u64,
+}
+
+/// The size of one encoded frame.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Encoded {
+    /// The whole sample, every OBU included: what the window counts.
+    pub sample_bytes: u64,
+    /// The frame's OBUs (frame, frame header, metadata, tile group); `B` is this minus 128.
+    pub frame_obu_bytes: u64,
+}
+
+/// The byte cap state for one copy: the `(pts, bytes)` of the kept samples of the last second.
+#[derive(Debug, Clone)]
+pub struct ByteCap {
+    level: Level,
+    /// `n = W*H` and `U = (W*H*15) >> 3` (`seq_profile` 0).
+    n: u128,
+    u: u128,
+    ts: u32,
+    q: u8,
+    start: u8,
+    window: VecDeque<(i64, u64)>,
+    sum: u128,
+    lowered: u64,
+}
+
+impl ByteCap {
+    /// A cap for a `w x h` copy at timescale `ts` and quality `q`. `retry` is the gate retry
+    /// number `r`: every frame's ladder starts at `q - 15r` (saturating at 0). `ts = 0` is
+    /// `Timing`.
+    pub fn new(level: Level, w: u32, h: u32, ts: u32, q: u8, retry: u32) -> Result<Self, Error> {
+        if ts == 0 {
+            return Err(TIMING);
+        }
+        let n = mul(u128::from(w), u128::from(h))?;
+        let u = mul(n, 15)?.checked_div(8).ok_or(TIMING)?;
+        let start =
+            u8::try_from(u32::from(q).saturating_sub(retry.saturating_mul(15))).unwrap_or(0);
+        Ok(Self {
+            level,
+            n,
+            u,
+            ts,
+            q,
+            start,
+            window: VecDeque::with_capacity(WINDOW_CAP),
+            sum: 0,
+            lowered: 0,
+        })
+    }
+
+    /// Encodes the next kept frame, `pts` in increasing order, down the ladder `s`, `s - 15`, ...,
+    /// `s - 60` (saturating at 0, a repeated quality not re-encoded), `s` the start of [`new`],
+    /// and returns the first quality that fits. The kept frame is the one from the last `encode`
+    /// call. `delta` is the frame's decode gap `Δ_t` in ticks (the last frame uses the previous
+    /// gap), `None` for a single kept frame.
+    ///
+    /// A frame fits when `8 * (W_f + B_f) <= cap_kbps * 1000` (`W_f` the bytes of the kept
+    /// samples with `pts` in `(pts - ts, pts)`, `B_f` its `sample_bytes`), `5*U >= 4*B` and,
+    /// with `delta`, `U * MaxDisplayRate * Δ_t >= B * MainCR * n * ts`.
+    ///
+    /// Errors: no step fits is `RateCap`; a `pts` not above the last, more than 301 frames in
+    /// one second, or an overflow is `Timing`; `encode`'s own errors pass through.
+    ///
+    /// [`new`]: ByteCap::new
+    pub fn push<E: From<Error>>(
+        &mut self,
+        pts: i64,
+        delta: Option<u64>,
+        mut encode: impl FnMut(u8) -> Result<Encoded, E>,
+    ) -> Result<u8, E> {
+        if self.window.back().is_some_and(|&(last, _)| last >= pts) {
+            return Err(TIMING.into());
+        }
+        let start = sub(i128::from(pts), i128::from(self.ts))?;
+        while let Some(&(p, b)) = self.window.front() {
+            if i128::from(p) > start {
+                break;
+            }
+            self.window.pop_front();
+            self.sum = self.sum.saturating_sub(u128::from(b));
+        }
+        if self.window.len() >= WINDOW_CAP {
+            return Err(TIMING.into());
+        }
+        let mut prev = None;
+        for i in 0..STEPS {
+            let quality = self.start.saturating_sub(STEP.saturating_mul(i));
+            if prev == Some(quality) {
+                break;
+            }
+            prev = Some(quality);
+            let e = encode(quality)?;
+            if self.fits(e, delta)? {
+                self.window.push_back((pts, e.sample_bytes));
+                self.sum = self
+                    .sum
+                    .checked_add(u128::from(e.sample_bytes))
+                    .ok_or(TIMING)?;
+                if quality != self.q {
+                    self.lowered = self.lowered.saturating_add(1);
+                }
+                return Ok(quality);
+            }
+        }
+        Err(RATE_CAP.into())
+    }
+
+    /// Frames kept at a quality other than `q` (so at a `base_q_idx` other than `q`'s), for the
+    /// record.
+    pub fn lowered(&self) -> u64 {
+        self.lowered
+    }
+
+    fn fits(&self, e: Encoded, delta: Option<u64>) -> Result<bool, Error> {
+        let window = self
+            .sum
+            .checked_add(u128::from(e.sample_bytes))
+            .ok_or(TIMING)?;
+        if mul(8, window)? > mul(u128::from(self.level.cap_kbps), 1000)? {
+            return Ok(false);
+        }
+        let b = u128::from(e.frame_obu_bytes.saturating_sub(128));
+        if mul(5, self.u)? < mul(4, b)? {
+            return Ok(false);
+        }
+        let Some(delta) = delta else {
+            return Ok(true);
+        };
+        let lhs = mul(
+            mul(self.u, u128::from(self.level.max_display_rate))?,
+            u128::from(delta),
+        )?;
+        let rhs = mul(
+            mul(mul(b, u128::from(self.level.main_cr))?, self.n)?,
+            u128::from(self.ts),
+        )?;
+        Ok(lhs >= rhs)
+    }
+}
+
+fn mul(a: u128, b: u128) -> Result<u128, Error> {
+    a.checked_mul(b).ok_or(TIMING)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// AV1 2.1: 3 Mbps, `MainCR` 2, `MaxDisplayRate` 8,363,520.
+    const L21: Level = Level {
+        cap_kbps: 3000,
+        main_cr: 2,
+        max_display_rate: 8_363_520,
+    };
+
+    fn m4(q: u8, retry: u32) -> ByteCap {
+        ByteCap::new(L21, 640, 360, 600, q, retry).unwrap()
+    }
+
+    fn sized(sample_bytes: u64, frame_obu_bytes: u64) -> Result<Encoded, Error> {
+        Ok(Encoded {
+            sample_bytes,
+            frame_obu_bytes,
+        })
+    }
+
+    #[test]
+    fn m4_ratio_vector() {
+        // B <= 261,360 (U = 432,000, bound 200/121), that is 261,488 bytes of frame OBUs.
+        let mut cap = m4(85, 0);
+        assert_eq!(cap.push(0, Some(20), |_| sized(261_488, 261_488)), Ok(85));
+        let mut cap = m4(85, 0);
+        assert_eq!(
+            cap.push(0, Some(20), |_| sized(261_489, 261_489)),
+            Err(RATE_CAP)
+        );
+    }
+
+    #[test]
+    fn window_375000() {
+        // 3 Mbps is 375,000 bytes per second; frame OBUs small so only the window binds.
+        let mut cap = m4(85, 0);
+        assert_eq!(cap.push(0, Some(300), |_| sized(300_000, 0)), Ok(85));
+        assert_eq!(cap.push(300, Some(300), |_| sized(75_000, 0)), Ok(85));
+        let mut cap = m4(85, 0);
+        assert_eq!(cap.push(0, Some(300), |_| sized(300_000, 0)), Ok(85));
+        assert_eq!(
+            cap.push(300, Some(300), |_| sized(75_001, 0)),
+            Err(RATE_CAP)
+        );
+        // A sample at exactly p(f) - ts is outside the window; one tick later it is inside.
+        let mut cap = m4(85, 0);
+        assert_eq!(cap.push(0, Some(600), |_| sized(300_000, 0)), Ok(85));
+        assert_eq!(cap.push(600, Some(600), |_| sized(375_000, 0)), Ok(85));
+        let mut cap = m4(85, 0);
+        assert_eq!(cap.push(0, Some(599), |_| sized(1, 0)), Ok(85));
+        assert_eq!(
+            cap.push(599, Some(599), |_| sized(375_000, 0)),
+            Err(RATE_CAP)
+        );
+    }
+
+    #[test]
+    fn window_187500() {
+        // AV1 2.0: 1.5 Mbps is 187,500 bytes per second.
+        let l20 = Level {
+            cap_kbps: 1500,
+            main_cr: 2,
+            max_display_rate: 4_423_680,
+        };
+        let mut cap = ByteCap::new(l20, 320, 240, 600, 85, 0).unwrap();
+        assert_eq!(cap.push(0, None, |_| sized(187_500, 0)), Ok(85));
+        let mut cap = ByteCap::new(l20, 320, 240, 600, 85, 0).unwrap();
+        assert_eq!(cap.push(0, None, |_| sized(187_501, 0)), Err(RATE_CAP));
+    }
+
+    #[test]
+    fn ladder() {
+        // Steps 0 and 1 do not fit, step 2 does; the next frame starts again at q.
+        let mut cap = m4(85, 0);
+        let mut asked = Vec::new();
+        let got = cap.push(0, Some(20), |q| {
+            asked.push(q);
+            sized(if q > 55 { 400_000 } else { 100 }, 0)
+        });
+        assert_eq!((got, asked), (Ok(55), vec![85, 70, 55]));
+        assert_eq!(cap.lowered(), 1);
+        let mut asked = Vec::new();
+        let got = cap.push(20, Some(20), |q| {
+            asked.push(q);
+            sized(100, 0)
+        });
+        assert_eq!((got, asked), (Ok(85), vec![85]));
+        assert_eq!(cap.lowered(), 1);
+
+        // All five steps fail.
+        let mut asked = Vec::new();
+        let got = m4(85, 0).push(0, Some(20), |q| {
+            asked.push(q);
+            sized(400_000, 0)
+        });
+        assert_eq!((got, asked), (Err(RATE_CAP), vec![85, 70, 55, 40, 25]));
+
+        // q = 10 saturates to 0, and 0 is encoded once.
+        let mut asked = Vec::new();
+        let got = m4(10, 0).push(0, Some(20), |q| {
+            asked.push(q);
+            sized(400_000, 0)
+        });
+        assert_eq!((got, asked), (Err(RATE_CAP), vec![10, 0]));
+
+        // Retry 1 starts at q - 15, and its first step counts as lowered.
+        let mut cap = m4(85, 1);
+        let mut asked = Vec::new();
+        let got = cap.push(0, Some(20), |q| {
+            asked.push(q);
+            sized(400_000, 0)
+        });
+        assert_eq!((got, asked), (Err(RATE_CAP), vec![70, 55, 40, 25, 10]));
+        let mut cap = m4(85, 1);
+        assert_eq!(cap.push(0, Some(20), |_| sized(100, 0)), Ok(70));
+        assert_eq!(cap.lowered(), 1);
+        // A retry past q starts at 0.
+        assert_eq!(m4(85, u32::MAX).push(0, None, |_| sized(100, 0)), Ok(0));
+    }
+
+    #[test]
+    fn single_frame() {
+        // Without a gap only 5U >= 4B applies: B <= 540,000.
+        let mut cap = m4(85, 0);
+        assert_eq!(cap.push(0, None, |_| sized(0, 540_128)), Ok(85));
+        let mut cap = m4(85, 0);
+        assert_eq!(cap.push(0, None, |_| sized(0, 540_129)), Err(RATE_CAP));
+        // The same frame with a gap breaks the per-unit bound.
+        let mut cap = m4(85, 0);
+        assert_eq!(cap.push(0, Some(20), |_| sized(0, 540_128)), Err(RATE_CAP));
+    }
+
+    #[test]
+    fn errors() {
+        assert_eq!(ByteCap::new(L21, 640, 360, 0, 85, 0).err(), Some(TIMING));
+        let mut cap = m4(85, 0);
+        assert_eq!(cap.push(10, Some(20), |_| sized(1, 0)), Ok(85));
+        assert_eq!(cap.push(10, Some(20), |_| sized(1, 0)), Err(TIMING));
+        assert_eq!(cap.push(9, Some(20), |_| sized(1, 0)), Err(TIMING));
+        // 301 frames in one second pass the window bound; the 302nd is rejected.
+        let mut cap = m4(85, 0);
+        for p in 0..301 {
+            assert_eq!(cap.push(p, Some(1), |_| sized(1, 0)), Ok(85));
+        }
+        assert_eq!(cap.push(301, Some(1), |_| sized(1, 0)), Err(TIMING));
+        // encode's own error passes through.
+        let mut cap = m4(85, 0);
+        let fail = Error::Invalid("encode");
+        assert_eq!(cap.push(0, None, |_| Err(fail)), Err(fail));
+    }
+}

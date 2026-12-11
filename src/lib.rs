@@ -3,6 +3,7 @@
 //! - [`rate`]: the frame-rate class, the target rate and the kept frames (`docs/rate.md`).
 //! - [`timing`]: the end of the source, where the copy's last frame ends.
 //! - [`scale`]: the copy's luma size and its chroma siting.
+//! - [`cap`]: the byte cap of the all-intra AV1 copy (`docs/cap.md`).
 //!
 //! Everything is exact integer arithmetic; no floats appear in rate or timing code.
 #![deny(unsafe_code)]
@@ -19,6 +20,7 @@
     )
 )]
 
+pub mod cap;
 mod error;
 pub mod rate;
 pub mod scale;
