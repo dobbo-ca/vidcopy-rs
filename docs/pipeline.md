@@ -44,9 +44,7 @@ One reader serves every walk; nothing grows with the length of the source.
    `scale::size`, av1 `choose_level` on the copy's size and kept timing, and `ByteCap` for that
    level.
 5. Edit list through isobmff `copy_edits` (a rate other than 1 is `EditListRate`); the copy's
-   first frame starts at the first kept `pts` plus the decode shift `S`, and a source lead (an
-   empty edit of more than 0 ticks) stays the copy's own empty edit. A lead before a `media_time`
-   above 0, or with `S` above 0, is `Timing`. The video `tapt`, when there is
+   first frame starts at the first kept `pts` plus its shift. The video `tapt`, when there is
    one, is isobmff `TrackAperture::read`, scaled by the coded sizes (`TrackAperture::scaled`).
 6. Walk C, decode order: each sample goes to the hevc decoder, tagged with its decode number;
    each output picture is checked against a third walk of the presentation times (order, size,
@@ -72,9 +70,8 @@ is a sync sample that depends on no other (`sample_depends_on` 2) and may be dep
 
 Audio samples keep their bytes, durations and flags (`WriteSample::copy`); the `mp4a` entry,
 `hdlr` and `sgpd` boxes are copied byte for byte, and the `smhd` balance is kept. The audio edit list
-is the source's: at most an empty edit (a lead of more than 0 ticks, kept as it is) and one edit of
-the source's `media_time` and `segment_duration` (0 stays 0), as the isobmff writer makes it; the
-samples keep their decode times. An edit that ends a movie tick or more
+is at most one edit of the source's `media_time` and length: its `segment_duration` plus the one of a
+source empty edit (0 stays 0), as the isobmff writer makes it. An edit that ends a movie tick or more
 after its media is `EditList`. The raw boxes
 go where isobmff places them: top-level ones between `ftyp` and `moov`, `moov` children after
 `mvex`, `trak` children after `mdia` of the track with the same id.
@@ -84,19 +81,12 @@ go where isobmff places them: top-level ones between `ftyp` and `moov`, `moov` c
 | Share | `max_alloc` | Notes |
 |---|---|---|
 | demux | 64 MiB | each isobmff read call, its own 64 MiB; single boxes and audio samples read whole at most 1 MiB. What the copy holds throughout is not counted here: the raw boxes and audio entries and `hdlr`s are capped by the 16 MiB `MetadataSize` rule, the audio `sgpd` and `sbgp` copies only by their call's 64 MiB |
-| decode | 352 MiB | hevc, its DPB the only picture queue |
+| decode | 256 MiB | hevc, its DPB the only picture queue |
 | scale | 32 MiB | yuvscale |
 | frames | 128 MiB | vidcopy's buffers: one source picture, the copy picture (8 and 16 bit), the largest sample |
 | encode | 160 MiB | av1, one frame at a time |
 | mux | 32 MiB | isobmff writer, one 2 s fragment (audio included) |
-| total | 768 MiB | the least `max_alloc` a call accepts |
-
-The decode share is for the largest stream of Level 5.1 or 5.2. hevc charges the pictures it
-keeps as references and the output copies that wait for their turn, at most
-`2 * MaxDpbSize` = 12 pictures together (H.265 A.4.2: 6 at the largest picture size). At
-4096x2176 and 10 bits, with the motion and block data, that is 323.0 MiB, plus the coded data of
-one picture and at most 1 MiB of SEI messages for each picture not yet output. A source of
-Level 6 or above that needs more is `LimitExceeded`.
+| total | 672 MiB | the least `max_alloc` a call accepts |
 
 ## Probe
 
@@ -104,8 +94,8 @@ Level 6 or above that needs more is `LimitExceeded`.
 |---|---|
 | no video track, or more than one | `VideoTrackCount` |
 | a track other than video and audio (`soun`): timed metadata (`mebx`), time code, text; refused whole, whatever its boxes | `TrackType` |
-| an audio track isobmff does not copy (`CopiedTrack::read`) | by its error (Errors, below): `AudioCodec`, `SampleTable`, `EditList`, `Timing`, `ApertureBox`, `Container` |
-| an audio `mp4a` entry without an `esds` that reads: the first `esds` (ISO/IEC 14496-14 5.6) among the children after the 28 bytes of a version 0 entry, each child before it a whole box; after its version and flags an `ES_Descriptor` (tag 3, ISO/IEC 14496-1 7.2.6.5; sizes of 1 to 4 bytes of 7 bits, 8.3.3, within the parent) with `ES_ID`, the flags and the fields they announce (`streamDependenceFlag` 0x80: 2 bytes, `URL_Flag` 0x40: a length byte and the URL, `OCRstreamFlag` 0x20: 2 bytes), then a `DecoderConfigDescriptor` (tag 4, 7.2.6.6) of any object type; for MPEG-4 audio (0x40), after its 13 fixed bytes, a `DecoderSpecificInfo` (tag 5, 7.2.6.7) holding the audio object type (5 bits; 31 is the escape, 6 more bits, ISO/IEC 14496-3 1.6.2.1) | `AudioCodec` |
+| an audio track isobmff does not copy (`CopiedTrack::read`), including a QuickTime `mp4a` of version 1 or 2 that it cannot write as version 0 | by its error (Errors, below): `AudioCodec(detail)`, `SampleTable`, `EditList`, `Timing`, `ApertureBox`, `Container` |
+| an audio `mp4a` entry (as the copy carries it: version 0, a QuickTime entry rewritten) without an `esds` that reads: the first `esds` (ISO/IEC 14496-14 5.6) among the children after the 28 bytes of a version 0 entry, each child before it a whole box; after its version and flags an `ES_Descriptor` (tag 3, ISO/IEC 14496-1 7.2.6.5; sizes of 1 to 4 bytes of 7 bits, 8.3.3, within the parent) with `ES_ID`, the flags and the fields they announce (`streamDependenceFlag` 0x80: 2 bytes, `URL_Flag` 0x40: a length byte and the URL, `OCRstreamFlag` 0x20: 2 bytes), then a `DecoderConfigDescriptor` (tag 4, 7.2.6.6) of any object type; for MPEG-4 audio (0x40), after its 13 fixed bytes, a `DecoderSpecificInfo` (tag 5, 7.2.6.7) holding the audio object type (5 bits; 31 is the escape, 6 more bits, ISO/IEC 14496-3 1.6.2.1) | `AudioCodec("esds")` |
 | an audio track with `sdtp`, `padb`, `stdp`, `subs`, `stps`, `stsh`, `saiz` or `saio` (in its `stbl` or a `traf`), or a `traf` `sgpd` or `sbgp` (from `CopiedTrack::read`) | `SampleTable` |
 | `emsg`, `prft` | `PositionalBox` |
 | data after the last box | `Container` |
@@ -146,7 +136,7 @@ follows.
 | isobmff | `Unsupported("edit list")` | `Unsupported(EditList)` (a rate other than 1 is caught from the edits first: `EditListRate`) |
 | | `Unsupported("timing...")` | `Unsupported(Timing(detail))` |
 | | `Unsupported("tapt")` | `Unsupported(ApertureBox)` |
-| | `Unsupported` `"sample entry"`, `"sample entries"`, `"mp4a version"`, `"wave"`, `"mp4a ..."` | `Unsupported(AudioCodec)` (vidcopy also refuses a QuickTime `mp4a` entry of version 1 or 2 itself) |
+| | `Unsupported` `"sample entry"`, `"sample entries"`, `"wave"`, or starting `"mp4a "` (`"mp4a version"`, `"mp4a size"`, `"mp4a vendor"`, `"mp4a rate"` and the like: a QuickTime entry the writer cannot write as version 0) | `Unsupported(AudioCodec(detail))`, the isobmff string |
 | | `Unsupported` `"sdtp"`, `"padb"`, `"stdp"`, `"subs"`, `"stps"`, `"stsh"`, `"saiz"`, `"saio"`, `"fragment sample groups"`, `"group index"` | `Unsupported(SampleTable)` |
 | | any other `Unsupported`; `UnknownFormat`, `NoMeta`, `NoMoov`, `NoSuchItem` | `Unsupported(Container)` |
 | | `LimitExceeded`, `OutOfMemory` | `LimitExceeded` |
@@ -185,14 +175,9 @@ picture.
 
 An SEI NAL unit that is not whole `sei_message()`s followed by exactly the 0x80 trailing byte
 is also `Unsupported(Sei)`: the decoder runs with `strict_sei`, so the copy never drops the
-messages after the fault.
-
-A decoded picture hash (132 in a suffix SEI NAL unit) that cannot be checked is `Unsupported(Sei)`
-too, also from `strict_sei`: two hashes of one `hash_type` with different values on a picture, a
-hash without a picture (before the first slice of a sample, or after an end of sequence), a length
-that is not one value per plane, a `hash_type` above 2, and a hash past the 1 MiB of messages hevc
-keeps per picture. Hashes of different types and exact repeats are dropped as above; a suffix SEI
-in the `hvcC` has no picture and is not read.
+messages after the fault. A picture hash that no check of the picture could use (a reserved
+`hash_type`, a wrong length, a second value of one type, no picture, past `max_metadata`) is refused
+the same way.
 
 The time code goes into the private type only: av1-rs does not write `metadata_type` 5
 (timecode), whose payload is bit-packed.

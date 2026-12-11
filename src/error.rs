@@ -64,9 +64,11 @@ pub enum Unsupported {
     ApertureBox,
     /// A track other than one video track and audio tracks.
     TrackType,
-    /// An audio sample entry other than a plain `mp4a`, or one without an `esds` that reads
-    /// to the audio object type (`docs/pipeline.md`, Probe).
-    AudioCodec,
+    /// An audio sample entry the copy does not carry, with the reason: `"sample entry"` (not
+    /// `mp4a`), `"sample entries"` (not one), `"wave"` (a `wave` in a version 0 entry),
+    /// `"mp4a ..."` (a QuickTime entry that cannot be written as version 0, or a short entry) or
+    /// `"esds"` (no `esds` that reads to the audio object type; `docs/pipeline.md`, Probe).
+    AudioCodec(&'static str),
     /// A sample table box the copy does not carry (`sdtp`, `padb`, `saiz` and the like).
     SampleTable,
     /// An edit list shape the copy does not carry.
@@ -107,10 +109,10 @@ impl From<isobmff::Error> for Error {
             E::Unsupported(what) => match what {
                 "edit list" => unsupported(Unsupported::EditList),
                 "tapt" => unsupported(Unsupported::ApertureBox),
-                "sample entry" | "sample entries" | "mp4a version" | "wave" => {
-                    unsupported(Unsupported::AudioCodec)
+                "sample entry" | "sample entries" | "wave" => {
+                    unsupported(Unsupported::AudioCodec(what))
                 }
-                _ if what.starts_with("mp4a ") => unsupported(Unsupported::AudioCodec),
+                _ if what.starts_with("mp4a ") => unsupported(Unsupported::AudioCodec(what)),
                 "sdtp"
                 | "padb"
                 | "stdp"
@@ -216,20 +218,23 @@ mod tests {
             (E::Unsupported("tapt"), code(Unsupported::ApertureBox)),
             (
                 E::Unsupported("sample entry"),
-                code(Unsupported::AudioCodec),
+                code(Unsupported::AudioCodec("sample entry")),
             ),
             (
                 E::Unsupported("sample entries"),
-                code(Unsupported::AudioCodec),
+                code(Unsupported::AudioCodec("sample entries")),
             ),
             (
                 E::Unsupported("mp4a version"),
-                code(Unsupported::AudioCodec),
+                code(Unsupported::AudioCodec("mp4a version")),
             ),
-            (E::Unsupported("wave"), code(Unsupported::AudioCodec)),
             (
                 E::Unsupported("mp4a esds count"),
-                code(Unsupported::AudioCodec),
+                code(Unsupported::AudioCodec("mp4a esds count")),
+            ),
+            (
+                E::Unsupported("wave"),
+                code(Unsupported::AudioCodec("wave")),
             ),
             (E::Unsupported("sdtp"), code(Unsupported::SampleTable)),
             (E::Unsupported("saio"), code(Unsupported::SampleTable)),
