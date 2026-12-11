@@ -148,11 +148,6 @@ pub fn encode_av1<R: Read + Seek, W: Write>(
             let e = t.entries.first().ok_or(AUDIO)?;
             let mut b = Vec::new();
             read_into(&cell, e.range, &mut b)?;
-            // A QuickTime entry (version 1 or 2) is read by isobmff but not yet checked here:
-            // its children are not at offset 36.
-            if b.get(16..18) != Some(&[0, 0][..]) {
-                return Err(AUDIO);
-            }
             mp4a_esds(&b).ok_or(AUDIO)?;
             Ok(c)
         })
@@ -580,6 +575,11 @@ fn dolby_nal(mut s: &[u8], len_size: usize) -> bool {
 /// (0x40) the 13 bytes of fixed fields are followed by a `DecoderSpecificInfo` (7.2.6.7) that
 /// holds the audio object type: 5 bits, or 11 when they are 31 (ISO/IEC 14496-3 1.6.2.1).
 fn mp4a_esds(b: &[u8]) -> Option<()> {
+    // A QuickTime entry (version 1 or 2) is read by isobmff but not yet checked here: its
+    // children are not at offset 36.
+    if b.get(16..18)? != [0, 0] {
+        return None;
+    }
     let mut rest = b.get(36..)?;
     let esds = loop {
         let (size, head) = match u32::from_be_bytes(*rest.first_chunk::<4>()?) {
@@ -1755,6 +1755,10 @@ mod tests {
         assert!(mp4a_esds(&mp4a(&btrt)).is_none());
         assert!(mp4a_esds(&mp4a(&[&[0u8, 0, 0, 4][..], b"btrt", &esds].concat())).is_none());
         assert!(mp4a_esds(&boxed(b"mp4a", &[0; 20])).is_none());
+        // A QuickTime entry of version 1, its fields read as children: refused.
+        let mut v1 = mp4a(&esds);
+        v1[17] = 1;
+        assert!(mp4a_esds(&v1).is_none());
         // No `ES_Descriptor`, no `DecoderConfigDescriptor`, no `DecoderSpecificInfo`.
         assert!(!esds_ok(lc.get(2..).unwrap()));
         assert!(!esds_ok(&desc(
