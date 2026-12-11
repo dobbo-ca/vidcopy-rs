@@ -37,9 +37,11 @@ pub enum Unsupported {
     RateCap,
     /// An SEI message the copy does not carry (`docs/pipeline.md`).
     Sei,
-    /// No VUI, colour codes outside the allowed sets, or codes that change between pictures.
+    /// No VUI, colour codes outside the allowed sets, codes that change between pictures, or a
+    /// source `colr` that differs from the VUI.
     Colour,
-    /// Not 4:2:0, or a luma or chroma depth other than 8 and 10.
+    /// Not 4:2:0, a luma or chroma depth other than 8 and 10, or neither Main nor Main 10 (H.265
+    /// Annex A.3).
     ChromaOrDepth,
     /// The copy needs an AV1 level above 4.1.
     LevelLimit,
@@ -51,7 +53,7 @@ pub enum Unsupported {
     PositionalBox,
     /// More than 16 MiB of raw metadata boxes.
     MetadataSize,
-    /// A sample entry child outside the allow-list.
+    /// A sample entry child outside the allow-list, or an entry size other than the SPS size.
     SampleEntryBox,
     /// A `clap`, `tapt` or aperture that cannot be scaled.
     ApertureBox,

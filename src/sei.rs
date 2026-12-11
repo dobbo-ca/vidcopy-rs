@@ -287,6 +287,7 @@ mod tests {
         );
         // Wrong sizes.
         assert_eq!(s.update(&[sei(144, &[1, 2, 3])]), Err(CLL));
+        assert_eq!(s.update(&[sei(144, &[1, 2, 3, 4, 5])]), Err(CLL));
         assert_eq!(s.update(&[sei(137, &[0; 23])]), Err(MDCV));
     }
 

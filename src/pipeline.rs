@@ -160,11 +160,15 @@ pub fn encode_av1<R: Read + Seek, W: Write>(
     );
     let info = hevc::probe_hvcc(&hvcc, &hevc_limits)?;
     check_format(&info)?;
+    check_profile(info.profile_idc, &hvcc)?;
     let vui = info.vui.ok_or(COLOUR)?;
-    if !colour_allowed(&vui) {
+    if !colour_allowed(&vui) || !colr_matches(entry.video.and_then(|v| v.colr), &vui) {
         return Err(COLOUR);
     }
     let src_size = (info.width, info.height);
+    if entry.size.map(|(w, h)| (u32::from(w), u32::from(h))) != Some(src_size) {
+        return Err(ENTRY);
+    }
     check_short_side(info.width, info.height)?;
     let ts = track.timescale;
 
@@ -596,6 +600,48 @@ fn check_format(info: &hevc::Info) -> Result<(), Error> {
     Ok(())
 }
 
+/// Main or Main 10 by the H.265 Annex A.3 conformance rule: `general_profile_idc` 1 or 2, or
+/// `general_profile_compatibility_flag[1]` or `[2]` set. The flags are bytes 2..6 of the
+/// HEVCDecoderConfigurationRecord (ISO/IEC 14496-15 8.3.3.1), `flag[j]` bit `31 - j`.
+fn check_profile(profile_idc: u8, hvcc: &[u8]) -> Result<(), Error> {
+    let compat = hvcc
+        .get(2..6)
+        .and_then(|b| b.try_into().ok())
+        .map_or(0, u32::from_be_bytes);
+    if matches!(profile_idc, 1 | 2) || compat & 0x6000_0000 != 0 {
+        Ok(())
+    } else {
+        Err(CHROMA)
+    }
+}
+
+/// A source `colr` (`nclx` or `nclc`) gives the VUI's codes, and an `nclx` its range.
+fn colr_matches(colr: Option<isobmff::Colr>, v: &hevc::Vui) -> bool {
+    let codes = |p: u16, t: u16, m: u16| {
+        (p, t, m)
+            == (
+                u16::from(v.colour_primaries),
+                u16::from(v.transfer_characteristics),
+                u16::from(v.matrix_coeffs),
+            )
+    };
+    match colr {
+        Some(isobmff::Colr::Nclx {
+            primaries,
+            transfer,
+            matrix,
+            full_range,
+        }) => codes(primaries, transfer, matrix) && full_range == v.video_full_range,
+        Some(isobmff::Colr::Nclc {
+            primaries,
+            transfer,
+            matrix,
+        }) => codes(primaries, transfer, matrix),
+        // Any other `colr` is refused by `check_entry`.
+        _ => true,
+    }
+}
+
 /// The source short side must be in 16..=2160 (the allow-list's size row).
 fn check_short_side(w: u32, h: u32) -> Result<(), Error> {
     if (16..=2160).contains(&w.min(h)) {
@@ -1000,7 +1046,9 @@ impl<R: Read + Seek> Frames<'_, R> {
             sample: WriteSample {
                 duration,
                 cto: 0,
-                flags: video_flags(true, true, true),
+                // Sync, depends on none, and may be depended on (`sample_is_depended_on` 1):
+                // every frame is a key frame with `refresh_frame_flags` 0xFF (AV1 5.9.2).
+                flags: video_flags(true, true, false),
             },
             cut,
         }))
@@ -1261,6 +1309,73 @@ mod tests {
     }
 
     #[test]
+    fn colr_against_vui() {
+        use isobmff::Colr;
+        let mut v = hevc::Vui {
+            aspect_ratio_idc: 0,
+            aspect_ratio: None,
+            video_format: 5,
+            video_full_range: false,
+            colour_primaries: 1,
+            transfer_characteristics: 1,
+            matrix_coeffs: 1,
+            chroma_sample_loc_type_top: 0,
+            chroma_sample_loc_type_bottom: 0,
+            default_display_window: None,
+        };
+        let nclx = |p, t, m, full_range| {
+            Some(Colr::Nclx {
+                primaries: p,
+                transfer: t,
+                matrix: m,
+                full_range,
+            })
+        };
+        let nclc = |p, t, m| {
+            Some(Colr::Nclc {
+                primaries: p,
+                transfer: t,
+                matrix: m,
+            })
+        };
+        assert!(colr_matches(None, &v));
+        assert!(colr_matches(nclx(1, 1, 1, false), &v));
+        assert!(colr_matches(nclc(1, 1, 1), &v));
+        for (p, t, m) in [(9, 1, 1), (1, 14, 1), (1, 1, 9), (257, 1, 1)] {
+            assert!(!colr_matches(nclx(p, t, m, false), &v), "{p} {t} {m}");
+            assert!(!colr_matches(nclc(p, t, m), &v), "{p} {t} {m}");
+        }
+        // The range bit: nclx only.
+        assert!(!colr_matches(nclx(1, 1, 1, true), &v));
+        v.video_full_range = true;
+        assert!(colr_matches(nclx(1, 1, 1, true), &v));
+        assert!(!colr_matches(nclx(1, 1, 1, false), &v));
+        assert!(colr_matches(nclc(1, 1, 1), &v));
+    }
+
+    #[test]
+    fn profile_annex_a3() {
+        // hvcC bytes 0..6: version, profile byte, then the compatibility flags.
+        let hvcc = |flags: u32| {
+            let mut b = vec![1, 0];
+            b.extend(flags.to_be_bytes());
+            b
+        };
+        let (f1, f2) = (1u32 << 30, 1u32 << 29);
+        assert_eq!(check_profile(4, &hvcc(f1)), Ok(()));
+        assert_eq!(check_profile(4, &hvcc(f2)), Ok(()));
+        assert_eq!(check_profile(4, &hvcc(0)), Err(CHROMA));
+        assert_eq!(check_profile(1, &hvcc(0)), Ok(()));
+        assert_eq!(check_profile(2, &hvcc(0)), Ok(()));
+        assert_eq!(check_profile(3, &hvcc(0)), Err(CHROMA));
+        // Other flags (flag[0], flag[3], flag[4]) do not count.
+        assert_eq!(
+            check_profile(4, &hvcc((1 << 31) | (1 << 28) | (1 << 27))),
+            Err(CHROMA)
+        );
+    }
+
+    #[test]
     fn tkhd_and_clap_scaling() {
         // 1920x1080 to 1280x720: the tkhd size and an identity clap.
         assert_eq!(scale_16_16(1920 << 16, 1280, 1920), Ok(1280 << 16));
@@ -1402,7 +1517,7 @@ mod tests {
         let key = WriteSample {
             duration: 20,
             cto: 0,
-            flags: video_flags(true, true, true),
+            flags: video_flags(true, true, false),
         };
         for i in 0..40u8 {
             if i.is_multiple_of(10) && i > 0 {
