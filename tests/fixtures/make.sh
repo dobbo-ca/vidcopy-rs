@@ -144,26 +144,37 @@ ff -f lavfi -i testsrc2=size=320x180:rate=30 -frames:v 3 -pix_fmt yuv420p \
 # HDR10: PQ (transfer 16), BT.2020, 10 bits, 320x180 at 30, 3 frames, with mastering display
 # G(8500,39850) B(6550,2300) R(35400,14600) WP(15635,16450), luminance 10000000 and 50, and
 # MaxCLL 1000, MaxFALL 400 as SEI only (pq_sei.mov). pq_boxes.mov adds the same values as mdcv
-# and clli in the hvc1 entry (the hdr_boxes.mov method). pq_boxes_differ.mov has a clli whose
-# MaxFALL is 401 against the SEI's 400: Colour.
+# and clli in the hvc1 entry (the hdr_boxes.mov method). Two negatives, each Colour:
+# pq_mdcv_differ.mov has an mdcv whose minimum luminance is 51 against the SEI's 50, and
+# pq_boxes_differ.mov a clli whose MaxFALL is 401 against the SEI's 400.
 ff -f lavfi -i testsrc2=size=320x180:rate=30 -frames:v 3 -pix_fmt yuv420p10le \
 	-c:v libx265 -preset fast \
 	-color_primaries bt2020 -color_trc smpte2084 -colorspace bt2020nc -color_range tv \
 	-x265-params "$one:colorprim=bt2020:transfer=smpte2084:colormatrix=bt2020nc:range=limited:master-display=G(8500,39850)B(6550,2300)R(35400,14600)WP(15635,16450)L(10000000,50):max-cll=1000,400" \
 	$mux pq_sei.mov
+# The mdcv box up to its minimum luminance, whose last byte the caller prints.
 pq_mdcv() {
 	printf '\000\000\000\040mdcv\041\064\233\252\031\226\010\374\212\110\071\010\075\023\100\102'
-	printf '\000\230\226\200\000\000\000\062'
+	printf '\000\230\226\200\000\000\000'
 }
 {
 	cat pq_sei.mov
 	pq_mdcv
+	printf '\062'
 	printf '\000\000\000\014clli\003\350\001\220'
 } >pq_boxes_in.mov
 ff -i pq_boxes_in.mov -map 0:v -c:v copy $mux pq_boxes.mov
 {
 	cat pq_sei.mov
 	pq_mdcv
+	printf '\063'
+	printf '\000\000\000\014clli\003\350\001\220'
+} >pq_boxes_in.mov
+ff -i pq_boxes_in.mov -map 0:v -c:v copy $mux pq_mdcv_differ.mov
+{
+	cat pq_sei.mov
+	pq_mdcv
+	printf '\062'
 	printf '\000\000\000\014clli\003\350\001\221'
 } >pq_boxes_in.mov
 ff -i pq_boxes_in.mov -map 0:v -c:v copy $mux pq_boxes_differ.mov
@@ -172,6 +183,7 @@ rm pq_boxes_in.mov
 files="m4.mov m4a.mov hdr.mov pq.mov unspec.mov two_video.mov audio.mov"
 files="$files m4_full.mp4 m4a_full.mp4 m4_8s.mov tapt.mov hdr_boxes.mov"
 files="$files bt601_625.mov bt601_525.mov pq_sei.mov pq_boxes.mov pq_boxes_differ.mov"
+files="$files pq_mdcv_differ.mov"
 echo "fixture SHA-256 (tests/fixtures/SHA256SUMS):"
 # shellcheck disable=SC2086
 sha256sum $files

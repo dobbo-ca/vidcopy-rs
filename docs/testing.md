@@ -37,6 +37,7 @@ every GitHub-hosted x86-64 runner has FMA, so CI runs one variant. Nothing is do
 | `bt601_525.mov` | the same, BT.601 525-line (6, 6, 6) | 3 frames, codes 6, 6, 6 |
 | `pq_sei.mov` | 320x180 at 30, 3 frames, 10-bit PQ BT.2020, BT.2020 1000/0.005 cd/m2 mastering display and light level 1000/400 SEI, no entry boxes | 3 frames, MDCV and CLL metadata on every frame |
 | `pq_boxes.mov` | `pq_sei.mov` with the same values in the entry's `mdcv` and `clli` | the same; the copy's `mdcv` and `clli` equal the source's |
+| `pq_mdcv_differ.mov` | `pq_sei.mov` with an `mdcv` whose minimum luminance is 51 (SEI: 50) and an equal `clli` | `Colour` |
 | `pq_boxes_differ.mov` | `pq_sei.mov` with a `clli` whose MaxFALL is 401 (SEI: 400) | `Colour` |
 
 ffmpeg 5.1.3's MOV muxer writes `mdcv` and `clli` only from the input stream's side data, and
@@ -56,7 +57,7 @@ many tracks as the source and one `av01` track; its sample count is the kept cou
 `rate::plan` over the source; `dts[i] - dts[0]` equals the kept `pts[i] - pts[0]`, `cto` 0,
 every sample sync with the flags `0x0240_0000` (`sample_is_depended_on` 1); `seq_level_idx` 1;
 every sample starts with the same sequence header and decodes with av1 to one 640x360 key frame; the user data unregistered SEI is present as private
-metadata (type 6); the HDR copy has the MDCV and CLL bytes on every frame. The colour fixtures (`unspec.mov`, `bt601_625.mov`, `bt601_525.mov`, `pq.mov`) copy at 320x180, level 2.0, with the source codes and no MDCV or CLL; `pq_sei.mov` and `pq_boxes.mov` carry the HDR10 MDCV and CLL bytes on every frame, and `pq_boxes.mov` keeps its `mdcv` and `clli`. For `m4_full.mp4` and
+metadata (type 6); the HDR copy has the MDCV and CLL bytes on every frame. The colour fixtures (`unspec.mov`, `bt601_625.mov`, `bt601_525.mov`, `pq.mov`) copy at 320x180, level 2.0, with the source codes in the AV1 frames and the `nclx` `colr` and no MDCV or CLL; `pq_sei.mov` and `pq_boxes.mov` carry the HDR10 MDCV and CLL bytes on every frame, and `pq_boxes.mov` keeps its `mdcv` and `clli`. For `m4_full.mp4` and
 `m4a_full.mp4`: the audio samples (bytes and durations) and the `mp4a` entry equal the source's;
 the audio edit list is the offset edit only (the source's last edit with `segment_duration` 0);
 the `udta`, `uuid` and `meta` boxes of every level equal the source's (ffmpeg's `moov` `udta`

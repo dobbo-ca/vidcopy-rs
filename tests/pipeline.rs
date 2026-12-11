@@ -335,8 +335,14 @@ fn colour_codes_copied() {
         ("bt601_525.mov", (6, 6, 6), 8),
         ("pq.mov", (9, 16, 9), 10),
     ] {
-        let (frames, ..) = check(name, (320, 180), 0);
+        let (frames, _, file) = check(name, (320, 180), 0);
         assert_eq!(frames.len(), 3, "{name}");
+        // The copy's `colr`: `nclx`, then primaries, transfer and matrix as `u16`.
+        let (colr, _) = entry_child(&file, b"colr");
+        assert_eq!(&file[colr + 8..colr + 12], b"nclx", "{name}");
+        let code = |at: usize| u16::from_be_bytes([file[colr + at], file[colr + at + 1]]);
+        let want = (u16::from(codes.0), u16::from(codes.1), u16::from(codes.2));
+        assert_eq!((code(12), code(14), code(16)), want, "{name}");
         for f in &frames {
             let c = &f.color;
             assert_eq!(
@@ -455,6 +461,7 @@ fn audio_sample_tables_refused() {
 fn refused() {
     let _g = serial();
     let cases = [
+        ("pq_mdcv_differ.mov", Unsupported::Colour),
         ("pq_boxes_differ.mov", Unsupported::Colour),
         ("two_video.mov", Unsupported::VideoTrackCount),
         ("audio.mov", Unsupported::AudioCodec),
