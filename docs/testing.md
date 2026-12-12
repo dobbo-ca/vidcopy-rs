@@ -6,7 +6,8 @@ built from `.github/ci/Dockerfile`. `test`: `cargo fmt --check`, `cargo clippy -
 (Fixtures, below) and the SSIMULACRA2 of the m4a copy (Quality, below). Non-test code also
 denies `unwrap`, `expect`, `panic`, unchecked indexing and unchecked arithmetic (`src/lib.rs`).
 The git dependencies are fetched in their own image layer (`cargo fetch --locked`); every check
-after it runs offline.
+after it runs offline. A third job, `macos`, checks the QuickTime AAC copies with AVFoundation
+(macOS, below).
 
 ## Fixtures
 
@@ -27,9 +28,13 @@ every GitHub-hosted x86-64 runner has FMA, so CI runs one variant. Nothing is do
 | `pq.mov` | 320x180 at 30, 3 frames, 10-bit PQ (transfer 16) BT.2020, no mastering display or light level | 3 frames, codes 9, 16, 9, no MDCV or CLL metadata |
 | `unspec.mov` | 320x180 at 30, 3 frames, x265's default colour (unspecified) | 3 frames, codes 2, 2, 2 |
 | `two_video.mov` | two video tracks | `VideoTrackCount` |
-| `audio.mov` | video and PCM audio (`sowt`, not `mp4a`) | `AudioCodec` |
+| `audio.mov` | video and PCM audio (`sowt`, not `mp4a`) | `AudioCodec("sample entry")` |
 | `m4_full.mp4` | `m4.mov` at 4 s as MP4 with AAC stereo at 48 kHz and ffmpeg's default `udta`/`meta`, `moov` at the end | 120 frames as `m4.mov`; audio, `mp4a` entry and raw boxes byte for byte; two fragments, audio interleaved at the cut |
 | `m4a_full.mp4` | the same at 2 s, all intra | 60 frames; the same, one fragment |
+| `aac_v1.mov` | 320x180 at 30, 1 s, all intra, with AAC stereo at 48 kHz (a tone of its own per channel); ffmpeg's MOV muxer writes a QuickTime `mp4a` of version 1 with the `esds` in a `wave` | 30 frames; the `mp4a` entry written as version 0 with the `esds` a direct child, built independently in the test; the audio samples and durations byte for byte; the edit as the source's |
+| `aac6_v1.mov` | the same with 5.1 AAC | refused, `AudioCodec("chan")`: its `chan` bitmap 0x3F (L R C LFE Ls Rs) disagrees with the `esds` order (C L R Ls Rs LFE); also as a version 2 entry built in the test |
+| `aac_late.mov` | `aac_v1.mov` at 45 frames, the audio 521.333 ms late: an empty edit of 500 ms, then media time 0 | the same; the copy keeps the source's edit list, the empty edit of 500 ms included, and the samples keep their times |
+| `raw_v1.mov`, `raw6_v1.mov` | `aac_v1.mov` and `aac6_v1.mov` stream-copied to fragmented MOV | the macOS job's report only (below) |
 | `m4_8s.mov` | `m4.mov` at 8 s (480 frames) | peak heap within 10% of `m4.mov`'s; 4 fragments |
 | `tapt.mov` | 640x360 at 30, 3 frames, 4:3 pixels, so ffmpeg's MOV muxer writes a `tapt` | at a cap of 180, the `tapt` scaled to 320x180 |
 | `hdr_boxes.mov` | `hdr.mov` at 3 frames with Display P3 mastering display SEI, and the same values in the `hvc1` entry's `mdcv` and `clli` (below) | 3 frames; the copy's `mdcv` and `clli` equal the source's |
@@ -91,6 +96,24 @@ with nothing written. For `m4.mov` and `m4a.mov` (and the `_full` pair)
 every frame's `base_q_idx` (read from the frame header, which av1 does not expose) must be one
 of the five ladder steps at `q` 85 (av1's map `255 - 210 * q / 85`: 45, 83, 120, 157, 194), and
 the test prints `m4a steps: q85=N q70=N q55=N q40=N q25=N lowered=N` (and the same for `m4`).
+
+## macOS
+
+The `macos` job (GitHub-hosted `macos-26`, after `pipeline`) reads the QuickTime AAC copies with
+AVFoundation (`tests/macos/check.swift`, built with `swiftc`). The `pipeline` job uploads the AAC
+sources and every kept copy (`VIDCOPY_OUT`) as the artifact `macos-files`. For `m4a_full` (the
+control, an ISO source), `aac_v1` and `aac_late`, the copy must have one
+audio track with the source's channels at 48 kHz, and `AVAssetReader` decodes source and copy to
+32-bit float PCM (stereo or `MPEG_5_1_D`, each buffer placed by its output time). From the first
+frame that is not silent (a reader can fill an empty edit with silence), the PCM must be the same
+at the same time to the same end, at the same distance from the first video sample. Both are read
+to the same explicit layout, so a channel order difference is a speaker difference: the copy
+must play every sound on the speaker the source plays it on, as macOS plays the source today.
+In the AAC fixtures every channel has its own tone, so a failure names the tone on each speaker
+(Goertzel).
+`sw_vers`, `afinfo` of the AAC sources, the copies and the raw files, and how AVFoundation reads
+the raw files (`raw_v1.mp4`, `raw6_v1.mp4`, `raw6_v2.mp4`: a QuickTime entry kept under an ISO
+brand) are information only.
 
 ## Quality
 
