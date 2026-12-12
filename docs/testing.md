@@ -33,7 +33,7 @@ every GitHub-hosted x86-64 runner has FMA, so CI runs one variant. Nothing is do
 | `m4a_full.mp4` | the same at 2 s, all intra | 60 frames; the same, one fragment |
 | `aac_v1.mov` | 320x180 at 30, 1 s, all intra, with AAC stereo at 48 kHz (a tone of its own per channel); ffmpeg's MOV muxer writes a QuickTime `mp4a` of version 1 with the `esds` in a `wave` | 30 frames; the `mp4a` entry written as version 0 with the `esds` a direct child, built independently in the test; the audio samples and durations byte for byte; the edit as the source's |
 | `aac6_v1.mov` | the same with 5.1 AAC | the same, 6 channels; also as `aac6_v2.mov`, the entry replaced by a version 2 entry in the test |
-| `aac_late.mov` | `aac_v1.mov` at 45 frames, the audio 521.333 ms late: an empty edit of 500 ms, then media time 0 | the same; the copy's one edit is the sum of the source's, and the audio starts 500 ms later |
+| `aac_late.mov` | `aac_v1.mov` at 45 frames, the audio 521.333 ms late: an empty edit of 500 ms, then media time 0 | the same; the copy keeps the source's edit list, the empty edit of 500 ms included, and the samples keep their times |
 | `raw_v1.mov`, `raw6_v1.mov` | `aac_v1.mov` and `aac6_v1.mov` stream-copied to fragmented MOV | the macOS job's report only (below) |
 | `m4_8s.mov` | `m4.mov` at 8 s (480 frames) | peak heap within 10% of `m4.mov`'s; 4 fragments |
 | `tapt.mov` | 640x360 at 30, 3 frames, 4:3 pixels, so ffmpeg's MOV muxer writes a `tapt` | at a cap of 180, the `tapt` scaled to 320x180 |

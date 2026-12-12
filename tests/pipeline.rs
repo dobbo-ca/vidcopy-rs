@@ -1020,20 +1020,10 @@ fn quicktime_copy(name: &str, src: &[u8], kids: usize, channels: u16) {
         assert_eq!(bytes(&file, x.range), bytes(src, y.range), "{name}: sample");
         assert_eq!(x.duration, y.duration, "{name}: duration");
     }
-    // An empty edit becomes a later start; its length is added to the one edit of the copy.
-    let last = *sa.edits.last().unwrap();
-    let total: u64 = sa.edits.iter().map(|e| e.segment_duration).sum();
-    let empty = total - last.segment_duration;
+    // The edit list is the source's, an empty edit included, and the samples keep their times.
     assert_eq!(s.timescale, c.timescale, "{name}: movie timescale");
-    let want = isobmff::Edit {
-        segment_duration: total,
-        ..last
-    };
-    assert_eq!(ca.edits, [want], "{name}: edit");
-    let shift = empty * u64::from(sa.timescale);
-    assert_eq!(shift % u64::from(s.timescale), 0, "{name}: whole shift");
-    let shift = (shift / u64::from(s.timescale)) as i64;
-    assert_eq!(cs[0].dts - ss[0].dts, shift, "{name}: start");
+    assert_eq!(ca.edits, sa.edits, "{name}: edits");
+    assert_eq!(cs[0].dts, ss[0].dts, "{name}: start");
     eprintln!("{name}: edits {:?}, {} samples", sa.edits, ss.len());
 }
 
