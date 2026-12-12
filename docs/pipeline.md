@@ -44,7 +44,9 @@ One reader serves every walk; nothing grows with the length of the source.
    `scale::size`, av1 `choose_level` on the copy's size and kept timing, and `ByteCap` for that
    level.
 5. Edit list through isobmff `copy_edits` (a rate other than 1 is `EditListRate`); the copy's
-   first frame starts at the first kept `pts` plus its shift. The video `tapt`, when there is
+   first frame starts at the first kept `pts` plus the decode shift `S`, and a source lead (an
+   empty edit of more than 0 ticks) stays the copy's own empty edit. A lead before a `media_time`
+   above 0, or with `S` above 0, is `Timing`. The video `tapt`, when there is
    one, is isobmff `TrackAperture::read`, scaled by the coded sizes (`TrackAperture::scaled`).
 6. Walk C, decode order: each sample goes to the hevc decoder, tagged with its decode number;
    each output picture is checked against a third walk of the presentation times (order, size,
@@ -70,8 +72,9 @@ is a sync sample that depends on no other (`sample_depends_on` 2) and may be dep
 
 Audio samples keep their bytes, durations and flags (`WriteSample::copy`); the `mp4a` entry,
 `hdlr` and `sgpd` boxes are copied byte for byte, and the `smhd` balance is kept. The audio edit list
-is at most one edit of the source's `media_time` and length: its `segment_duration` plus the one of a
-source empty edit (0 stays 0), as the isobmff writer makes it. An edit that ends a movie tick or more
+is the source's: at most an empty edit (a lead of more than 0 ticks, kept as it is) and one edit of
+the source's `media_time` and `segment_duration` (0 stays 0), as the isobmff writer makes it; the
+samples keep their decode times. An edit that ends a movie tick or more
 after its media is `EditList`. The raw boxes
 go where isobmff places them: top-level ones between `ftyp` and `moov`, `moov` children after
 `mvex`, `trak` children after `mdia` of the track with the same id.
@@ -143,7 +146,7 @@ follows.
 | isobmff | `Unsupported("edit list")` | `Unsupported(EditList)` (a rate other than 1 is caught from the edits first: `EditListRate`) |
 | | `Unsupported("timing...")` | `Unsupported(Timing(detail))` |
 | | `Unsupported("tapt")` | `Unsupported(ApertureBox)` |
-| | `Unsupported` `"sample entry"`, `"sample entries"`, `"mp4a version"`, `"wave"` | `Unsupported(AudioCodec)` |
+| | `Unsupported` `"sample entry"`, `"sample entries"`, `"mp4a version"`, `"wave"`, `"mp4a ..."` | `Unsupported(AudioCodec)` (vidcopy also refuses a QuickTime `mp4a` entry of version 1 or 2 itself) |
 | | `Unsupported` `"sdtp"`, `"padb"`, `"stdp"`, `"subs"`, `"stps"`, `"stsh"`, `"saiz"`, `"saio"`, `"fragment sample groups"`, `"group index"` | `Unsupported(SampleTable)` |
 | | any other `Unsupported`; `UnknownFormat`, `NoMeta`, `NoMoov`, `NoSuchItem` | `Unsupported(Container)` |
 | | `LimitExceeded`, `OutOfMemory` | `LimitExceeded` |
