@@ -3,7 +3,7 @@
 **Goal:** copy the audio of a QuickTime source whose `mp4a` sample entry is of version 1 or 2
 (the `esds` inside a `wave`), as ffmpeg's MOV muxer and Apple's tools write it.
 
-**Approach:** isobmff 5882114 writes such an entry as version 0 with the `esds` a direct child
+**Approach:** isobmff (since 5882114; pinned bfbd0fa) writes such an entry as version 0 with the `esds` a direct child
 (`CopiedTrack::entry`), or refuses it with a detail. vidcopy checks the `esds` of the entry the
 copy carries, not the source entry, and keeps the isobmff detail in `AudioCodec(detail)`.
 
@@ -19,7 +19,8 @@ copy carries, not the source entry, and keeps the isobmff detail in `AudioCodec(
    empty edit kept) and the samples keep their times. A version 2 source built from the 6-channel
    file by replacing its entry. Both 6-channel sources are refused, `AudioCodec("chan")`: their
    `chan` bitmap 0x3F disagrees with the `esds`. A vendor, packet size, rate or `esds` patch is
-   refused with its detail.
+   refused with its detail; an `esds` patch is `"chan"` while the `chan` is there (the rule reads
+   the `esds` first) and `"esds"` with the `chan` renamed `free`.
 4. CI: the `quality-report` output also holds the sources and the kept copies; the `pipeline` job
    uploads them; a `macos` job (`macos-26`) runs `tests/macos/check.swift` (`docs/testing.md`,
    macOS).

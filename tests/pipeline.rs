@@ -1094,18 +1094,24 @@ fn raw_quicktime_entries_for_the_report() {
 fn quicktime_aac_entry_refused() {
     let _g = serial();
     // Bytes of the version 1 entry: the vendor (20), the packet size (30), the sample rate's
-    // fraction (34), and the tag of the `ES_Descriptor` in the `esds`, which then does not read.
+    // fraction (34), and the tag of the `ES_Descriptor` in the `esds`, which then does not read:
+    // the `chan` rule reads the `esds` first, so it refuses; with the `chan` renamed `free`,
+    // vidcopy's own `esds` check refuses.
     let src = fixture("aac_v1.mov");
     let (entry, e) = sound_entry(&src);
     let at = e.offset as usize;
     let esds = entry.windows(4).position(|w| w == b"esds").unwrap();
-    for (byte, value, what) in [
-        (20, b'a', "mp4a vendor"),
-        (31, 1, "mp4a packet size"),
-        (35, 1, "mp4a rate"),
-        (esds + 8, 9, "esds"),
+    let chan = entry.windows(4).position(|w| w == b"chan").unwrap();
+    let mut free = src.clone();
+    free[at + chan..at + chan + 4].copy_from_slice(b"free");
+    for (f, byte, value, what) in [
+        (&src, 20, b'a', "mp4a vendor"),
+        (&src, 31, 1, "mp4a packet size"),
+        (&src, 35, 1, "mp4a rate"),
+        (&src, esds + 8, 9, "chan"),
+        (&free, esds + 8, 9, "esds"),
     ] {
-        let mut f = src.clone();
+        let mut f = f.clone();
         f[at + byte] = value;
         let r = copy(&f, &cap360());
         assert_eq!(
