@@ -32,7 +32,7 @@ every GitHub-hosted x86-64 runner has FMA, so CI runs one variant. Nothing is do
 | `m4_full.mp4` | `m4.mov` at 4 s as MP4 with AAC stereo at 48 kHz and ffmpeg's default `udta`/`meta`, `moov` at the end | 120 frames as `m4.mov`; audio, `mp4a` entry and raw boxes byte for byte; two fragments, audio interleaved at the cut |
 | `m4a_full.mp4` | the same at 2 s, all intra | 60 frames; the same, one fragment |
 | `aac_v1.mov` | 320x180 at 30, 1 s, all intra, with AAC stereo at 48 kHz (a tone of its own per channel); ffmpeg's MOV muxer writes a QuickTime `mp4a` of version 1 with the `esds` in a `wave` | 30 frames; the `mp4a` entry written as version 0 with the `esds` a direct child, built independently in the test; the audio samples and durations byte for byte; the edit as the source's |
-| `aac6_v1.mov` | the same with 5.1 AAC | the same, 6 channels; also as `aac6_v2.mov`, the entry replaced by a version 2 entry in the test |
+| `aac6_v1.mov` | the same with 5.1 AAC | refused, `AudioCodec("chan")`: its `chan` bitmap 0x3F (L R C LFE Ls Rs) disagrees with the `esds` order (C L R Ls Rs LFE); also as a version 2 entry built in the test |
 | `aac_late.mov` | `aac_v1.mov` at 45 frames, the audio 521.333 ms late: an empty edit of 500 ms, then media time 0 | the same; the copy keeps the source's edit list, the empty edit of 500 ms included, and the samples keep their times |
 | `raw_v1.mov`, `raw6_v1.mov` | `aac_v1.mov` and `aac6_v1.mov` stream-copied to fragmented MOV | the macOS job's report only (below) |
 | `m4_8s.mov` | `m4.mov` at 8 s (480 frames) | peak heap within 10% of `m4.mov`'s; 4 fragments |
@@ -102,7 +102,7 @@ the test prints `m4a steps: q85=N q70=N q55=N q40=N q25=N lowered=N` (and the sa
 The `macos` job (GitHub-hosted `macos-26`, after `pipeline`) reads the QuickTime AAC copies with
 AVFoundation (`tests/macos/check.swift`, built with `swiftc`). The `pipeline` job uploads the AAC
 sources and every kept copy (`VIDCOPY_OUT`) as the artifact `macos-files`. For `m4a_full` (the
-control, an ISO source), `aac_v1`, `aac_late`, `aac6_v1` and `aac6_v2`, the copy must have one
+control, an ISO source), `aac_v1` and `aac_late`, the copy must have one
 audio track with the source's channels at 48 kHz, and `AVAssetReader` decodes source and copy to
 32-bit float PCM (stereo or `MPEG_5_1_D`, each buffer placed by its output time). From the first
 frame that is not silent (a reader can fill an empty edit with silence), the PCM must be the same

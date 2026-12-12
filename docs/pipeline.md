@@ -146,7 +146,7 @@ follows.
 | isobmff | `Unsupported("edit list")` | `Unsupported(EditList)` (a rate other than 1 is caught from the edits first: `EditListRate`) |
 | | `Unsupported("timing...")` | `Unsupported(Timing(detail))` |
 | | `Unsupported("tapt")` | `Unsupported(ApertureBox)` |
-| | `Unsupported` `"sample entry"`, `"sample entries"`, `"wave"`, or starting `"mp4a "` (`"mp4a version"`, `"mp4a size"`, `"mp4a vendor"`, `"mp4a rate"` and the like: a QuickTime entry the writer cannot write as version 0) | `Unsupported(AudioCodec(detail))`, the isobmff string |
+| | `Unsupported` `"sample entry"`, `"sample entries"`, `"wave"`, `"chan"` (a `chan` whose channel order differs from the `esds`), or starting `"mp4a "` (`"mp4a version"`, `"mp4a size"`, `"mp4a vendor"`, `"mp4a rate"` and the like: a QuickTime entry the writer cannot write as version 0) | `Unsupported(AudioCodec(detail))`, the isobmff string |
 | | `Unsupported` `"sdtp"`, `"padb"`, `"stdp"`, `"subs"`, `"stps"`, `"stsh"`, `"saiz"`, `"saio"`, `"fragment sample groups"`, `"group index"` | `Unsupported(SampleTable)` |
 | | any other `Unsupported`; `UnknownFormat`, `NoMeta`, `NoMoov`, `NoSuchItem` | `Unsupported(Container)` |
 | | `LimitExceeded`, `OutOfMemory` | `LimitExceeded` |

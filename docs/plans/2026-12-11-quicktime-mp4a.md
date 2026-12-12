@@ -9,15 +9,16 @@ copy carries, not the source entry, and keeps the isobmff detail in `AudioCodec(
 
 ## Tasks
 
-1. Pins: isobmff 058f9e3, and hevc and av1 at the same isobmff. `Unsupported::AudioCodec` takes
-   the detail (`"sample entry"`, `"sample entries"`, `"wave"`, `"mp4a ..."`, `"esds"`); the error
-   map passes every `"mp4a "` string through. Unit test: the map, one row per detail.
+1. Pins: isobmff bfbd0fa, and hevc and av1 at the same isobmff. `Unsupported::AudioCodec` takes
+   the detail (`"sample entry"`, `"sample entries"`, `"wave"`, `"chan"`, `"mp4a ..."`, `"esds"`); the
+   error map passes every `"mp4a "` string through. Unit test: the map, one row per detail.
 2. Fixtures (`make.sh`): `aac_v1.mov`, `aac6_v1.mov`, `aac_late.mov` (an empty edit of 500 ms),
    `raw_v1.mov`, `raw6_v1.mov`. Sums from the first CI run.
 3. Pipeline tests: the copy's entry equals the version 0 entry built independently from the
    source; the audio samples and durations byte for byte; the edit list is the source's (an
    empty edit kept) and the samples keep their times. A version 2 source built from the 6-channel
-   file by replacing its entry (`aac6_v2.mov`). A vendor, packet size, rate or `esds` patch is
+   file by replacing its entry. Both 6-channel sources are refused, `AudioCodec("chan")`: their
+   `chan` bitmap 0x3F disagrees with the `esds`. A vendor, packet size, rate or `esds` patch is
    refused with its detail.
 4. CI: the `quality-report` output also holds the sources and the kept copies; the `pipeline` job
    uploads them; a `macos` job (`macos-26`) runs `tests/macos/check.swift` (`docs/testing.md`,
@@ -26,5 +27,5 @@ copy carries, not the source entry, and keeps the isobmff detail in `AudioCodec(
 
 ## Order
 
-The macOS job must pass before this merges. The pins are already merge commits (hevc 6b75585,
-av1 e385b5b), the same as on main.
+The macOS job must pass before this merges. The pins are merge commits (isobmff bfbd0fa, hevc
+a8d415a, av1 efd4375).

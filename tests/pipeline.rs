@@ -1038,10 +1038,10 @@ fn keep_raw(name: &str, file: &[u8]) {
 #[test]
 fn quicktime_aac_entries_rewritten() {
     let _g = serial();
-    for (name, channels) in [("aac_v1.mov", 2), ("aac6_v1.mov", 6), ("aac_late.mov", 2)] {
+    for name in ["aac_v1.mov", "aac_late.mov"] {
         let src = fixture(name);
         assert_eq!(sound_entry(&src).0[16..18], [0, 1], "{name}: version");
-        quicktime_copy(name, &src, 52, channels);
+        quicktime_copy(name, &src, 52, 2);
     }
     let late = fixture("aac_late.mov");
     let lim = isobmff::Limits::default();
@@ -1050,13 +1050,16 @@ fn quicktime_aac_entries_rewritten() {
     assert_eq!((e.len(), e[0].media_time, e[1].media_time), (2, -1, 0));
     assert_eq!(e[0].segment_duration, 500);
 
-    // Version 2, which this ffmpeg writes only above 65535 Hz: the 6-channel entry replaced.
+    // The 5.1 source carries a `chan` bitmap (0x3F, L R C LFE Ls Rs) that disagrees with the
+    // `esds` order (C L R Ls Rs LFE): refused, as version 1 and as version 2 (which this ffmpeg
+    // writes only above 65535 Hz: the entry replaced).
+    let chan = Some(Error::Unsupported(Unsupported::AudioCodec("chan")));
     let src = fixture("aac6_v1.mov");
+    assert_eq!(copy(&src, &cap360()).err(), chan, "aac6_v1.mov");
     let (v1, at) = sound_entry(&src);
     let v2 = version_2(&v1, 6);
     let src = replace_entry(&src, at, &v2);
-    keep_raw("aac6_v2.mov", &src);
-    quicktime_copy("aac6_v2.mov", &src, 72, 6);
+    assert_eq!(copy(&src, &cap360()).err(), chan, "aac6_v2.mov");
 }
 
 /// The fragmented MOVs as a raw copy would be, the QuickTime entry kept under an ISO brand: the

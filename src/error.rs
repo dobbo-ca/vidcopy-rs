@@ -65,7 +65,8 @@ pub enum Unsupported {
     /// A track other than one video track and audio tracks.
     TrackType,
     /// An audio sample entry the copy does not carry, with the reason: `"sample entry"` (not
-    /// `mp4a`), `"sample entries"` (not one), `"wave"` (a `wave` in a version 0 entry),
+    /// `mp4a`), `"sample entries"` (not one), `"wave"` (a `wave` in a version 0 entry), `"chan"`
+    /// (a `chan` whose channel order differs from the `esds` channel configuration),
     /// `"mp4a ..."` (a QuickTime entry that cannot be written as version 0, or a short entry) or
     /// `"esds"` (no `esds` that reads to the audio object type; `docs/pipeline.md`, Probe).
     AudioCodec(&'static str),
@@ -109,7 +110,7 @@ impl From<isobmff::Error> for Error {
             E::Unsupported(what) => match what {
                 "edit list" => unsupported(Unsupported::EditList),
                 "tapt" => unsupported(Unsupported::ApertureBox),
-                "sample entry" | "sample entries" | "wave" => {
+                "sample entry" | "sample entries" | "wave" | "chan" => {
                     unsupported(Unsupported::AudioCodec(what))
                 }
                 _ if what.starts_with("mp4a ") => unsupported(Unsupported::AudioCodec(what)),
@@ -235,6 +236,10 @@ mod tests {
             (
                 E::Unsupported("wave"),
                 code(Unsupported::AudioCodec("wave")),
+            ),
+            (
+                E::Unsupported("chan"),
+                code(Unsupported::AudioCodec("chan")),
             ),
             (E::Unsupported("sdtp"), code(Unsupported::SampleTable)),
             (E::Unsupported("saio"), code(Unsupported::SampleTable)),

@@ -173,8 +173,6 @@ struct Check {
             ("m4a_full (control)", "m4a_full.mp4", "m4a_full.av1.mp4", 2),
             ("aac_v1", "aac_v1.mov", "aac_v1.av1.mp4", 2),
             ("aac_late", "aac_late.mov", "aac_late.av1.mp4", 2),
-            ("aac6_v1", "aac6_v1.mov", "aac6_v1.av1.mp4", 6),
-            ("aac6_v2", "aac6_v2.mov", "aac6_v2.av1.mp4", 6),
         ]
         var failed = false
         for (name, source, copy, channels) in pairs {
