@@ -180,10 +180,36 @@ ff -i pq_boxes_in.mov -map 0:v -c:v copy $mux pq_mdcv_differ.mov
 ff -i pq_boxes_in.mov -map 0:v -c:v copy $mux pq_boxes_differ.mov
 rm pq_boxes_in.mov
 
+# QuickTime AAC: ffmpeg's MOV muxer writes a sound description of version 1, with the esds in a
+# wave child, for stereo and for 6 channels alike. 320x180 at 30, 1 s, all intra; AAC at 48 kHz, a
+# tone of its own on every channel, so a swapped channel shows. aac_late.mov: the audio starts late,
+# as an empty edit and an edit of media_time 0; the offset is 500 ms and the 1024 priming samples
+# (25024 / 48000 s), so the empty edit is a whole number of milliseconds. raw_*.mov: the same
+# streams as fragmented MOV, for the macOS job, which reports how its readers take the source entry.
+quick="-fflags +bitexact -flags:v +bitexact -flags:a +bitexact -map_metadata -1 -tag:v hvc1 -f mov"
+tone2="aevalsrc=0.3*sin(2*PI*440*t)|0.3*sin(2*PI*660*t):c=stereo:s=48000:d=1"
+tone6="aevalsrc=0.3*sin(2*PI*440*t)|0.3*sin(2*PI*660*t)|0.3*sin(2*PI*880*t)"
+tone6="$tone6|0.3*sin(2*PI*60*t)|0.3*sin(2*PI*1100*t)|0.3*sin(2*PI*1320*t):c=5.1:s=48000:d=1"
+# aac_mov OUT FRAMES TONE BITRATE [input options of the audio]
+aac_mov() {
+	name=$1 frames=$2 tone=$3 rate=$4
+	shift 4
+	ff -cpuflags 0 -f lavfi -i testsrc2=size=320x180:rate=30 "$@" -f lavfi -i "$tone" \
+		-map 0:v -map 1:a -frames:v "$frames" -pix_fmt yuv420p \
+		-c:v libx265 -preset fast $ffbt709 -x265-params "$one:$bt709:keyint=1:bframes=0" \
+		-c:a aac -b:a "$rate" $quick "$name"
+}
+aac_mov aac_v1.mov 30 "$tone2" 128k
+aac_mov aac6_v1.mov 30 "$tone6" 384k
+aac_mov aac_late.mov 45 "$tone2" 128k -itsoffset 0.521333
+frag="-movflags +empty_moov+default_base_moof+skip_trailer -frag_duration 1000000"
+ff -i aac_v1.mov -map 0 -c copy $frag $quick raw_v1.mov
+ff -i aac6_v1.mov -map 0 -c copy $frag $quick raw6_v1.mov
+
 files="m4.mov m4a.mov hdr.mov pq.mov unspec.mov two_video.mov audio.mov"
 files="$files m4_full.mp4 m4a_full.mp4 m4_8s.mov tapt.mov hdr_boxes.mov"
 files="$files bt601_625.mov bt601_525.mov pq_sei.mov pq_boxes.mov pq_boxes_differ.mov"
-files="$files pq_mdcv_differ.mov"
+files="$files pq_mdcv_differ.mov aac_v1.mov aac6_v1.mov aac_late.mov raw_v1.mov raw6_v1.mov"
 echo "fixture SHA-256 (tests/fixtures/SHA256SUMS):"
 # shellcheck disable=SC2086
 sha256sum $files

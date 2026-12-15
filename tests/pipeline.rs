@@ -464,7 +464,7 @@ fn refused() {
         ("pq_mdcv_differ.mov", Unsupported::Colour),
         ("pq_boxes_differ.mov", Unsupported::Colour),
         ("two_video.mov", Unsupported::VideoTrackCount),
-        ("audio.mov", Unsupported::AudioCodec),
+        ("audio.mov", Unsupported::AudioCodec("sample entry")),
     ];
     for (name, code) in cases {
         let r = copy(&fixture(name), &cap360());
@@ -892,6 +892,234 @@ fn m4_full_audio_and_raw_boxes() {
 fn m4a_full_audio_and_raw_boxes() {
     let _g = serial();
     audio_and_raw("m4a_full.mp4", 60, 1);
+}
+
+/// `file` with the bytes of the box `e` (the audio sample entry) replaced by `new`, and the size of
+/// every box around it corrected. The media data must not move: `moov` is last, or the file is
+/// fragmented with offsets from each `moof`.
+fn replace_entry(file: &[u8], e: isobmff::Extent, new: &[u8]) -> Vec<u8> {
+    let (at, len) = (e.offset as usize, e.length as usize);
+    let mut out = file.to_vec();
+    let mut p = 0;
+    while p < at {
+        let size = u32::from_be_bytes(file[p..p + 4].try_into().unwrap()) as usize;
+        assert!(size >= 8, "box size");
+        if p + size <= at {
+            p += size;
+            continue;
+        }
+        let grown = (size + new.len() - len) as u32;
+        out[p..p + 4].copy_from_slice(&grown.to_be_bytes());
+        // The `stsd` children follow its version, flags and entry count.
+        p += if &file[p + 4..p + 8] == b"stsd" {
+            16
+        } else {
+            8
+        };
+    }
+    assert_eq!(p, at);
+    out.splice(at..at + len, new.iter().copied());
+    out
+}
+
+/// The only audio track of `m`.
+fn sound(m: &isobmff::Movie) -> &isobmff::Track {
+    let mut t = m.tracks.iter().filter(|t| &t.handler.0 == b"soun");
+    let first = t.next().expect("audio track");
+    assert!(t.next().is_none());
+    first
+}
+
+/// The audio sample entry of `file`, whole, and where it is.
+fn sound_entry(file: &[u8]) -> (Vec<u8>, isobmff::Extent) {
+    let lim = isobmff::Limits::default();
+    let m = isobmff::parse_movie(file, &lim, &AtomicBool::new(false)).unwrap();
+    let e = sound(&m).entries[0].range;
+    (bytes(file, e).to_vec(), e)
+}
+
+/// A whole box.
+fn boxed(kind: &[u8; 4], payload: &[u8]) -> Vec<u8> {
+    [&(payload.len() as u32 + 8).to_be_bytes()[..], kind, payload].concat()
+}
+
+/// The QuickTime version 2 sound description of the version 1 `mp4a` entry `v1`, for 48 kHz and
+/// `channels`, with the same children (the 72 fixed bytes of QTFF's `SoundDescriptionV2`).
+fn version_2(v1: &[u8], channels: u32) -> Vec<u8> {
+    assert_eq!(v1[16..18], [0, 1], "version");
+    let mut p = v1[8..16].to_vec();
+    // Version, revision, vendor, then the fixed channel count, sample size, compression ID, packet
+    // size and sample rate.
+    p.extend([0, 2, 0, 0, 0, 0, 0, 0]);
+    p.extend([0, 3, 0, 16, 0xFF, 0xFE, 0, 0, 0, 1, 0, 0]);
+    p.extend(72u32.to_be_bytes());
+    p.extend(48000f64.to_be_bytes());
+    p.extend(channels.to_be_bytes());
+    p.extend(0x7F00_0000u32.to_be_bytes());
+    // Bits per channel, format flags, bytes per packet, frames per packet.
+    for v in [0u32, 0, 0, 1024] {
+        p.extend(v.to_be_bytes());
+    }
+    p.extend(&v1[52..]);
+    boxed(b"mp4a", &p)
+}
+
+/// The ISO entry of a QuickTime entry at 48 kHz whose children start at `kids`: the fixed fields of
+/// version 0, then the children with `wave` replaced by the `esds` it holds.
+fn version_0(qt: &[u8], kids: usize, channels: u16) -> Vec<u8> {
+    let children = |b: &[u8]| -> Vec<Vec<u8>> {
+        let (mut out, mut p) = (Vec::new(), 0);
+        while p < b.len() {
+            let size = u32::from_be_bytes(b[p..p + 4].try_into().unwrap()) as usize;
+            out.push(b[p..p + size].to_vec());
+            p += size;
+        }
+        out
+    };
+    let mut p = qt[8..16].to_vec();
+    p.extend([0; 8]);
+    p.extend(channels.to_be_bytes());
+    p.extend([0, 16, 0, 0, 0, 0]);
+    p.extend((48000u32 << 16).to_be_bytes());
+    let mut waves = 0;
+    for c in children(&qt[kids..]) {
+        if &c[4..8] == b"wave" {
+            waves += 1;
+            let inner = children(&c[8..]);
+            p.extend(inner.iter().find(|k| &k[4..8] == b"esds").unwrap());
+        } else {
+            p.extend(c);
+        }
+    }
+    assert_eq!(waves, 1, "wave");
+    boxed(b"mp4a", &p)
+}
+
+/// The copy of a QuickTime AAC source `name`, kept with its source for the macOS job: the entry is
+/// the version 0 rewrite, and the samples, their durations and the presented times are the
+/// source's.
+fn quicktime_copy(name: &str, src: &[u8], kids: usize, channels: u16) {
+    let file = copy(src, &cap360()).unwrap();
+    keep(name, &file);
+    let (entry, _) = sound_entry(src);
+    let (got, _) = sound_entry(&file);
+    assert_eq!(got, version_0(&entry, kids, channels), "{name}: entry");
+    let cancel = AtomicBool::new(false);
+    let lim = isobmff::Limits::default();
+    let s = isobmff::parse_movie(src, &lim, &cancel).unwrap();
+    let c = isobmff::parse_movie(&file, &lim, &cancel).unwrap();
+    let (sa, ca) = (sound(&s), sound(&c));
+    let walk = |t: &isobmff::Track, f: &[u8]| -> Vec<isobmff::Sample> {
+        t.samples(Cursor::new(f), &lim, &cancel)
+            .map(Result::unwrap)
+            .collect()
+    };
+    let (ss, cs) = (walk(sa, src), walk(ca, &file));
+    assert_eq!(cs.len(), ss.len(), "{name}: samples");
+    for (x, y) in cs.iter().zip(&ss) {
+        assert_eq!(bytes(&file, x.range), bytes(src, y.range), "{name}: sample");
+        assert_eq!(x.duration, y.duration, "{name}: duration");
+    }
+    // The edit list is the source's, an empty edit included, and the samples keep their times.
+    assert_eq!(s.timescale, c.timescale, "{name}: movie timescale");
+    assert_eq!(ca.edits, sa.edits, "{name}: edits");
+    assert_eq!(cs[0].dts, ss[0].dts, "{name}: start");
+    eprintln!("{name}: edits {:?}, {} samples", sa.edits, ss.len());
+}
+
+/// Writes `file` to `VIDCOPY_OUT` (the macOS job reads it).
+fn keep_raw(name: &str, file: &[u8]) {
+    if let Some(dir) = std::env::var_os("VIDCOPY_OUT") {
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(PathBuf::from(dir).join(name), file).unwrap();
+    }
+}
+
+#[test]
+fn quicktime_aac_entries_rewritten() {
+    let _g = serial();
+    for name in ["aac_v1.mov", "aac_late.mov"] {
+        let src = fixture(name);
+        assert_eq!(sound_entry(&src).0[16..18], [0, 1], "{name}: version");
+        quicktime_copy(name, &src, 52, 2);
+    }
+    let late = fixture("aac_late.mov");
+    let lim = isobmff::Limits::default();
+    let m = isobmff::parse_movie(&late, &lim, &AtomicBool::new(false)).unwrap();
+    let e = &sound(&m).edits;
+    assert_eq!((e.len(), e[0].media_time, e[1].media_time), (2, -1, 0));
+    assert_eq!(e[0].segment_duration, 500);
+
+    // The 5.1 source carries a `chan` bitmap (0x3F, L R C LFE Ls Rs) that disagrees with the
+    // `esds` order (C L R Ls Rs LFE): refused, as version 1 and as version 2 (which this ffmpeg
+    // writes only above 65535 Hz: the entry replaced).
+    let chan = Some(Error::Unsupported(Unsupported::AudioCodec("chan")));
+    let src = fixture("aac6_v1.mov");
+    assert_eq!(copy(&src, &cap360()).err(), chan, "aac6_v1.mov");
+    let (v1, at) = sound_entry(&src);
+    let v2 = version_2(&v1, 6);
+    let src = replace_entry(&src, at, &v2);
+    assert_eq!(copy(&src, &cap360()).err(), chan, "aac6_v2.mov");
+}
+
+/// The fragmented MOVs as a raw copy would be, the QuickTime entry kept under an ISO brand: the
+/// macOS job reports how its readers take them.
+#[test]
+fn raw_quicktime_entries_for_the_report() {
+    let _g = serial();
+    let iso = |mut f: Vec<u8>| {
+        assert_eq!(&f[4..8], b"ftyp");
+        let size = u32::from_be_bytes(f[..4].try_into().unwrap()) as usize;
+        let mut n = 0;
+        for at in (8..size).step_by(4) {
+            if &f[at..at + 4] == b"qt  " {
+                f[at..at + 4].copy_from_slice(b"iso5");
+                n += 1;
+            }
+        }
+        assert!(n > 0, "no qt brand");
+        f
+    };
+    keep_raw("raw_v1.mp4", &iso(fixture("raw_v1.mov")));
+    let six = fixture("raw6_v1.mov");
+    let (v1, at) = sound_entry(&six);
+    keep_raw(
+        "raw6_v2.mp4",
+        &iso(replace_entry(&six, at, &version_2(&v1, 6))),
+    );
+    keep_raw("raw6_v1.mp4", &iso(six));
+}
+
+#[test]
+fn quicktime_aac_entry_refused() {
+    let _g = serial();
+    // Bytes of the version 1 entry: the vendor (20), the packet size (30), the sample rate's
+    // fraction (34), and the tag of the `ES_Descriptor` in the `esds`, which then does not read:
+    // the `chan` rule reads the `esds` first, so it refuses; with the `chan` renamed `free`,
+    // vidcopy's own `esds` check refuses.
+    let src = fixture("aac_v1.mov");
+    let (entry, e) = sound_entry(&src);
+    let at = e.offset as usize;
+    let esds = entry.windows(4).position(|w| w == b"esds").unwrap();
+    let chan = entry.windows(4).position(|w| w == b"chan").unwrap();
+    let mut free = src.clone();
+    free[at + chan..at + chan + 4].copy_from_slice(b"free");
+    for (f, byte, value, what) in [
+        (&src, 20, b'a', "mp4a vendor"),
+        (&src, 31, 1, "mp4a packet size"),
+        (&src, 35, 1, "mp4a rate"),
+        (&src, esds + 8, 9, "chan"),
+        (&free, esds + 8, 9, "esds"),
+    ] {
+        let mut f = f.clone();
+        f[at + byte] = value;
+        let r = copy(&f, &cap360());
+        assert_eq!(
+            r.err(),
+            Some(Error::Unsupported(Unsupported::AudioCodec(what))),
+            "{what}"
+        );
+    }
 }
 
 #[test]

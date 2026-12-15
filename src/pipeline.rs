@@ -68,7 +68,7 @@ const OUTPUT_COUNT: Error = Error::Unsupported(Unsupported::Timing("timing: outp
 const COLOUR: Error = Error::Unsupported(Unsupported::Colour);
 const CHROMA: Error = Error::Unsupported(Unsupported::ChromaOrDepth);
 const CODEC: Error = Error::Unsupported(Unsupported::Codec);
-const AUDIO: Error = Error::Unsupported(Unsupported::AudioCodec);
+const ESDS: Error = Error::Unsupported(Unsupported::AudioCodec("esds"));
 const ENTRY: Error = Error::Unsupported(Unsupported::SampleEntryBox);
 const APERTURE: Error = Error::Unsupported(Unsupported::ApertureBox);
 const CONTAINER: Error = Error::Unsupported(Unsupported::Container);
@@ -143,12 +143,8 @@ pub fn encode_av1<R: Read + Seek, W: Write>(
         .iter()
         .map(|t| {
             let c = CopiedTrack::read(&movie, t, sh, &demux, cancel)?;
-            // `CopiedTrack::read` took one `mp4a` entry, one whole box; the probe's 16 MiB
-            // raw cap bounds it.
-            let e = t.entries.first().ok_or(AUDIO)?;
-            let mut b = Vec::new();
-            read_into(&cell, e.range, &mut b)?;
-            mp4a_esds(&b).ok_or(AUDIO)?;
+            // The entry the copy carries, one whole `mp4a` box of version 0.
+            mp4a_esds(c.entry()).ok_or(ESDS)?;
             Ok(c)
         })
         .collect::<Result<Vec<_>, Error>>()?;
@@ -575,8 +571,7 @@ fn dolby_nal(mut s: &[u8], len_size: usize) -> bool {
 /// (0x40) the 13 bytes of fixed fields are followed by a `DecoderSpecificInfo` (7.2.6.7) that
 /// holds the audio object type: 5 bits, or 11 when they are 31 (ISO/IEC 14496-3 1.6.2.1).
 fn mp4a_esds(b: &[u8]) -> Option<()> {
-    // A QuickTime entry (version 1 or 2) is read by isobmff but not yet checked here: its
-    // children are not at offset 36.
+    // Version 0 only: the children of a QuickTime entry (version 1 or 2) are not at offset 36.
     if b.get(16..18)? != [0, 0] {
         return None;
     }
