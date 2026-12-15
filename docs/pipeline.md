@@ -3,7 +3,8 @@
 The AV1 copy reads the source with isobmff-rs, decodes it with hevc-rs, scales it with
 yuvscale-rs, encodes it with av1-rs and writes a fragmented MP4 with isobmff-rs. The call is
 `encode_av1(src, av1_body, &Params, &Limits, &cancel) -> Result<Head, Error>`. The copy has
-the AV1 video, every AAC (`mp4a`) audio track of the source copied sample for sample, the raw
+the AV1 video, every AAC (`mp4a`) audio, timed metadata (`mebx`) and time code (`tmcd`) track
+of the source copied sample for sample, the `tref` of every track, the raw
 metadata boxes (`udta`, `meta`, `uuid`) byte for byte, and the video `tapt` scaled. The probe
 (below) refuses what it lists; the boxes inside the video track that the re-encode rebuilds (a QuickTime `ctab` or
 `load`, say) are not carried over.
@@ -33,9 +34,10 @@ One reader serves every walk; nothing grows with the length of the source.
    then `limits.max_alloc` below the shares' total is `LimitExceeded`, both before anything is
    read. With `T = limits.max_threads`: `d = max(1, T/4)` threads decode (hevc) and
    scale (yuvscale), `min(8, max(1, T - d))` encode (av1).
-2. Probe: `read_movie`, then the checks of Probe (below). Each audio track is read by isobmff
-   `CopiedTrack::read`, which refuses what it cannot copy (Errors, below), then its `esds` is
-   read (Probe, below), and the raw boxes by `RawHead::read`. Then the sample entry children,
+2. Probe: `read_movie`, then the checks of Probe (below). Each audio, timed metadata and time
+   code track is read, in source order, by isobmff `CopiedTrack::read`, which refuses what it
+   cannot copy (Errors, below), then the `esds` of each audio track is read (Probe, below), and
+   the raw boxes and the `tref` of every track by `RawHead::read`. Then the sample entry children,
    the `hvcC` SPS (4:2:0, 8 or 10 bits, Main, Main 10, Main Intra or Main 10 Intra, a VUI with
    allowed colour codes that the entry's `colr` agrees with, the entry's width and height, a
    short side in `16..=2160`).
@@ -43,7 +45,7 @@ One reader serves every walk; nothing grows with the length of the source.
 4. Walk B, presentation order: `Keeper` gives the kept frames, `g_min` and `s_max`; then
    `scale::size`, av1 `choose_level` on the copy's size and kept timing, and `ByteCap` for that
    level.
-5. Edit list through isobmff `copy_edits` (a rate other than 1 is `EditListRate`); the copy's
+5. Edit list through isobmff `copy_edits` (a rate other than 1 was refused in the probe); the copy's
    first frame starts at the first kept `pts` plus the decode shift `S`, and a source lead (an
    empty edit of more than 0 ticks) stays the copy's own empty edit. A lead before a `media_time`
    above 0, or with `S` above 0, is `Timing`. The video `tapt`, when there is
@@ -57,7 +59,7 @@ One reader serves every walk; nothing grows with the length of the source.
    unchanged), encoded all-intra by av1 inside
    `ByteCap::push` with its metadata OBUs, and pushed to isobmff `MovieWriter`. A fragment is cut
    when `floor((pts - p0) / 2 ts)` changes, `p0` the first kept `pts`. Before the cut, every
-   audio sample whose decode time is before the new fragment's first `pts` (each in its own
+   sample of a copied track whose decode time is before the new fragment's first `pts` (each in its own
    timescale, edit lists left out) goes into the fragment being closed, in decode order.
 7. After the decoder flush: the output count must equal the sample count and every kept frame
    must have been written (`Timing("timing: output count")`). The audio left goes into the last
@@ -78,6 +80,14 @@ samples keep their decode times. An edit that ends a movie tick or more
 after its media is `EditList`. The raw boxes
 go where isobmff places them: top-level ones between `ftyp` and `moov`, `moov` children after
 `mvex`, `trak` children after `mdia` of the track with the same id.
+
+Timed metadata (`mebx`) and time code (`tmcd`) tracks are copied as audio is, after the video
+track in source order: the samples, the edit list and its rules, the entry, `hdlr` and `sgpd`
+byte for byte, and the media header (`gmhd` with every child, `nmhd` or `sthd`) byte for byte in
+place of `smhd`. `gmhd` is QuickTime's, not an ISO/IEC 14496-12 media header; it is kept as the
+source has it. The `tref` of every track (a `cdsc` on a `mebx` track, a `tmcd` on the video
+track) is copied byte for byte after `tkhd` and `edts`; the track ids are the source's, so each
+reference names the same track. A reference of 0 is copied as it is.
 
 ## Budgets
 
@@ -103,7 +113,11 @@ Level 6 or above that needs more is `LimitExceeded`.
 | Source | Code |
 |---|---|
 | no video track, or more than one | `VideoTrackCount` |
-| a track other than video and audio (`soun`): timed metadata (`mebx`), time code, text; refused whole, whatever its boxes | `TrackType` |
+| a track other than video, audio (`soun`), timed metadata (`meta`) and time code (`tmcd`), for example text; refused whole, whatever its boxes | `TrackType` |
+| a `meta` track whose entry is not `mebx` (`mett`, `urim`, ...), a `tmcd` track whose entry is not `tmcd` (`tc64`) (from `CopiedTrack::read`, `"track entry"`) | `TrackType` |
+| a `meta` or `tmcd` track with other than one sample entry (from `CopiedTrack::read`, `"track entries"`) | `SampleEntryBox` |
+| an edit with a rate other than 1 on any track | `EditListRate` |
+| a `meta` or `tmcd` track isobmff does not copy otherwise: a box other than `udta`, `meta`, `uuid`, `tref` in the `trak` and exactly one media header (`gmhd`, `nmhd` or `sthd`), `dinf` and `hdlr` in `minf`, `sgpd` and `sbgp` in `stbl`; an edit shape the copy cannot hold, or media that ends at least one movie tick before its edit; an `mdhd` timescale of 0 | by its error (Errors, below): `Container`, `EditList`, `Timing`, `SampleTable`, `ApertureBox` |
 | an audio track isobmff does not copy (`CopiedTrack::read`), including a QuickTime `mp4a` of version 1 or 2 that it cannot write as version 0 | by its error (Errors, below): `AudioCodec(detail)`, `SampleTable`, `EditList`, `Timing`, `ApertureBox`, `Container` |
 | an audio `mp4a` entry (as the copy carries it: version 0, a QuickTime entry rewritten) without an `esds` that reads: the first `esds` (ISO/IEC 14496-14 5.6) among the children after the 28 bytes of a version 0 entry, each child before it a whole box; after its version and flags an `ES_Descriptor` (tag 3, ISO/IEC 14496-1 7.2.6.5; sizes of 1 to 4 bytes of 7 bits, 8.3.3, within the parent) with `ES_ID`, the flags and the fields they announce (`streamDependenceFlag` 0x80: 2 bytes, `URL_Flag` 0x40: a length byte and the URL, `OCRstreamFlag` 0x20: 2 bytes), then a `DecoderConfigDescriptor` (tag 4, 7.2.6.6) of any object type; for MPEG-4 audio (0x40), after its 13 fixed bytes, a `DecoderSpecificInfo` (tag 5, 7.2.6.7) holding the audio object type (5 bits; 31 is the escape, 6 more bits, ISO/IEC 14496-3 1.6.2.1) | `AudioCodec("esds")` |
 | an audio track with `sdtp`, `padb`, `stdp`, `subs`, `stps`, `stsh`, `saiz` or `saio` (in its `stbl` or a `traf`), or a `traf` `sgpd` or `sbgp` (from `CopiedTrack::read`) | `SampleTable` |
@@ -113,7 +127,7 @@ Level 6 or above that needs more is `LimitExceeded`.
 | a top-level or `moov` box that is not `udta`, `meta` or `uuid` and that the writer does not rebuild (`mdat`, `free`, `skip`, `wide`, `pnot`, `mvex`, `sidx`, `styp`, `mfra`, `mfro`, `ssix`, `iods`, ...) | `Container` |
 | raw metadata boxes over 16 MiB | `MetadataSize` |
 | a `meta` at any level whose `iloc` has an extent at a file offset (construction method 0), or a `meta` that cannot be read | `Container` |
-| a `udta`, `meta` or `uuid` that isobmff does not place (in a `moof` or `traf`, or deeper in a `trak` than its children); a `tref` | `Container` |
+| a `udta`, `meta` or `uuid` that isobmff does not place (in a `moof` or `traf`, or deeper in a `trak` than its children); two `tref` boxes in a `trak`, or a non-zero `tref` reference to a track the source does not have (from `RawHead::read`; a `tref` is otherwise copied on every track, the video's included) | `Container` |
 | a video `tapt` with more than one, a child other than `clef`, `prof`, `enof`, a repeated or malformed child, or a size that does not scale | `ApertureBox` (or `Malformed("tapt")`) |
 | `dvh1`, `dvhe` entry, a `dvcC`/`dvvC` child, or a NAL of type 62 or 63 in a sample (walk C) | `DolbyVision` |
 | an entry other than `hvc1`, `hev1` | `Codec` |
@@ -143,7 +157,8 @@ follows.
 
 | Crate | Error | vidcopy |
 |---|---|---|
-| isobmff | `Unsupported("edit list")` | `Unsupported(EditList)` (a rate other than 1 is caught from the edits first: `EditListRate`) |
+| isobmff | `Unsupported("edit list")` | `Unsupported(EditList)` (a rate other than 1, on any track, is caught from the edits first: `EditListRate`) |
+| | `Unsupported("track entries")`; `Unsupported("track entry")` | `Unsupported(SampleEntryBox)`; `Unsupported(TrackType)` |
 | | `Unsupported("timing...")` | `Unsupported(Timing(detail))` |
 | | `Unsupported("tapt")` | `Unsupported(ApertureBox)` |
 | | `Unsupported` `"sample entry"`, `"sample entries"`, `"wave"`, `"chan"` (a `chan` whose channel order differs from the `esds`), or starting `"mp4a "` (`"mp4a version"`, `"mp4a size"`, `"mp4a vendor"`, `"mp4a rate"` and the like: a QuickTime entry the writer cannot write as version 0) | `Unsupported(AudioCodec(detail))`, the isobmff string |
