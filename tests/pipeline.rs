@@ -1179,7 +1179,7 @@ fn other_track_copy(name: &str, src: &[u8], kind: &[u8; 4]) {
             .collect()
     };
     let (ss, cs) = (walk(st, src), walk(ct, &file));
-    // The source track as ffmpeg writes it (the box dump of the design note, T10).
+    // The source track as ffmpeg writes it (a box dump of the source time code track).
     eprintln!(
         "{name}: {} edits {:?}, mdhd timescale {}, movie timescale {}, samples {:?}",
         String::from_utf8_lossy(kind),

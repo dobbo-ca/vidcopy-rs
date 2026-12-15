@@ -117,13 +117,13 @@ Level 6 or above that needs more is `LimitExceeded`.
 | a `meta` track whose entry is not `mebx` (`mett`, `urim`, ...), a `tmcd` track whose entry is not `tmcd` (`tc64`) (from `CopiedTrack::read`, `"track entry"`) | `TrackType` |
 | a `meta` or `tmcd` track with other than one sample entry (from `CopiedTrack::read`, `"track entries"`) | `SampleEntryBox` |
 | an edit with a rate other than 1 on any track | `EditListRate` |
-| a `meta` or `tmcd` track isobmff does not copy otherwise: a box other than `udta`, `meta`, `uuid`, `tref` in the `trak` and exactly one media header (`gmhd`, `nmhd` or `sthd`), `dinf` and `hdlr` in `minf`, `sgpd` and `sbgp` in `stbl`; an edit shape the copy cannot hold, or media that ends at least one movie tick before its edit; an `mdhd` timescale of 0 | by its error (Errors, below): `Container`, `EditList`, `Timing`, `SampleTable`, `ApertureBox` |
+| a `meta` or `tmcd` track isobmff does not copy otherwise: a box other than `udta`, `meta`, `uuid`, `tref` in the `trak` and exactly one media header (`gmhd`, `nmhd` or `sthd`), `dinf` and `hdlr` in `minf`, `sgpd` and `sbgp` in `stbl` (the padding boxes `free`, `skip` and `wide` are dropped); an edit shape the copy cannot hold, or media that ends at least one movie tick before its edit; an `mdhd` timescale of 0 | by its error (Errors, below): `Container`, `EditList`, `Timing`, `SampleTable`, `ApertureBox` |
 | an audio track isobmff does not copy (`CopiedTrack::read`), including a QuickTime `mp4a` of version 1 or 2 that it cannot write as version 0 | by its error (Errors, below): `AudioCodec(detail)`, `SampleTable`, `EditList`, `Timing`, `ApertureBox`, `Container` |
 | an audio `mp4a` entry (as the copy carries it: version 0, a QuickTime entry rewritten) without an `esds` that reads: the first `esds` (ISO/IEC 14496-14 5.6) among the children after the 28 bytes of a version 0 entry, each child before it a whole box; after its version and flags an `ES_Descriptor` (tag 3, ISO/IEC 14496-1 7.2.6.5; sizes of 1 to 4 bytes of 7 bits, 8.3.3, within the parent) with `ES_ID`, the flags and the fields they announce (`streamDependenceFlag` 0x80: 2 bytes, `URL_Flag` 0x40: a length byte and the URL, `OCRstreamFlag` 0x20: 2 bytes), then a `DecoderConfigDescriptor` (tag 4, 7.2.6.6) of any object type; for MPEG-4 audio (0x40), after its 13 fixed bytes, a `DecoderSpecificInfo` (tag 5, 7.2.6.7) holding the audio object type (5 bits; 31 is the escape, 6 more bits, ISO/IEC 14496-3 1.6.2.1) | `AudioCodec("esds")` |
 | an audio track with `sdtp`, `padb`, `stdp`, `subs`, `stps`, `stsh`, `saiz` or `saio` (in its `stbl` or a `traf`), or a `traf` `sgpd` or `sbgp` (from `CopiedTrack::read`) | `SampleTable` |
 | `emsg`, `prft` | `PositionalBox` |
 | data after the last box | `Container` |
-| a box in an audio track other than `udta`, `meta`, `uuid` in the `trak` and what the writer copies or rebuilds in its place (`dinf`, `hdlr` and at most one `smhd` in `minf`, `sgpd` and `sbgp` in `stbl`), or the padding boxes `free`, `skip` and `wide` at any level, which are dropped (from `CopiedTrack::read`) | `Container` |
+| a box in an audio track other than `udta`, `meta`, `uuid`, `tref` in the `trak` and what the writer copies or rebuilds in its place (`dinf`, `hdlr` and at most one `smhd` in `minf`, `sgpd` and `sbgp` in `stbl`), or the padding boxes `free`, `skip` and `wide` at any level, which are dropped (from `CopiedTrack::read`) | `Container` |
 | a top-level or `moov` box that is not `udta`, `meta` or `uuid` and that the writer does not rebuild (`mdat`, `free`, `skip`, `wide`, `pnot`, `mvex`, `sidx`, `styp`, `mfra`, `mfro`, `ssix`, `iods`, ...) | `Container` |
 | raw metadata boxes over 16 MiB | `MetadataSize` |
 | a `meta` at any level whose `iloc` has an extent at a file offset (construction method 0), or a `meta` that cannot be read | `Container` |
@@ -181,7 +181,7 @@ follows.
 | | `Cancelled` | `Cancelled` |
 
 The other `Unsupported` codes (`Sei`, `Colour`, `Size`, `PositionalBox`, `MetadataSize`,
-`SampleEntryBox`, `TrackType`, `DolbyVision`) are vidcopy's own probe results.
+`SampleEntryBox`, `TrackType`, `DolbyVision`) are vidcopy's own probe results, and `SampleEntryBox` and `TrackType` also come from the isobmff details above.
 
 ## SEI to AV1 metadata (`sei`)
 

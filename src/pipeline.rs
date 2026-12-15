@@ -4,8 +4,9 @@
 //! Three walks over the source timestamps (A: end and class; B: kept frames, `g_min`, `s_max`;
 //! C: the samples in decode order, with a timeline that says keep or drop for each output
 //! picture), one reader shared by all of them. Nothing grows with the length of the source: the
-//! decoder's DPB is the only picture queue and the writer holds one 2 s fragment. The audio
-//! tracks are copied sample for sample, walked alongside and pushed at each fragment cut.
+//! decoder's DPB is the only picture queue and the writer holds one 2 s fragment. The audio,
+//! timed metadata and time code tracks are copied sample for sample, walked alongside and pushed
+//! at each fragment cut.
 
 use std::cell::{OnceCell, RefCell};
 use std::io::{self, Read, Seek, SeekFrom, Write};
