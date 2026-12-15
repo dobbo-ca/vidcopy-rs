@@ -1133,7 +1133,11 @@ fn handled<'a>(m: &'a isobmff::Movie, kind: &[u8; 4]) -> &'a isobmff::Track {
 /// The `tref` boxes of every track of `m`, whole, by track id.
 fn trefs(file: &[u8], m: &isobmff::Movie) -> Vec<(u32, Vec<Vec<u8>>)> {
     let tref = |t: &isobmff::Track| -> Vec<Vec<u8>> {
-        t.raw.tref.iter().map(|&e| bytes(file, e).to_vec()).collect()
+        t.raw
+            .tref
+            .iter()
+            .map(|&e| bytes(file, e).to_vec())
+            .collect()
     };
     m.tracks.iter().map(|t| (t.id, tref(t))).collect()
 }
