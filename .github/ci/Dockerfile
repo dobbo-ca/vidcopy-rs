@@ -86,4 +86,4 @@ RUN mkdir /report \
 FROM scratch AS quality-report
 COPY --from=quality /report /
 COPY --from=pipeline /out /macos/
-COPY --from=fixtures /fixtures/m4a_full.mp4 /fixtures/aac_v1.mov /fixtures/aac6_v1.mov /fixtures/aac_late.mov /macos/
+COPY --from=fixtures /fixtures/m4a_full.mp4 /fixtures/aac_v1.mov /fixtures/aac_late.mov /macos/

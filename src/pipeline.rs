@@ -4,8 +4,9 @@
 //! Three walks over the source timestamps (A: end and class; B: kept frames, `g_min`, `s_max`;
 //! C: the samples in decode order, with a timeline that says keep or drop for each output
 //! picture), one reader shared by all of them. Nothing grows with the length of the source: the
-//! decoder's DPB is the only picture queue and the writer holds one 2 s fragment. The audio
-//! tracks are copied sample for sample, walked alongside and pushed at each fragment cut.
+//! decoder's DPB is the only picture queue and the writer holds one 2 s fragment. The audio,
+//! timed metadata and time code tracks are copied sample for sample, walked alongside and pushed
+//! at each fragment cut.
 
 use std::cell::{OnceCell, RefCell};
 use std::io::{self, Read, Seek, SeekFrom, Write};
@@ -79,11 +80,13 @@ const WRITER: Error = Error::Malformed("writer");
 /// `av1_body` as it is made and the head (`ftyp`, `moov`, `sidx`) is returned. The stored copy is
 /// the head followed by the body; on `Err` the caller discards the body.
 ///
-/// The source has one HEVC video track and any number of audio tracks, which isobmff copies
-/// byte for byte when it can (`CopiedTrack`); any other track is `TrackType`. The raw metadata
-/// boxes (`udta`, `meta`, `uuid`) are copied byte for byte where isobmff places them
-/// (`RawHead`); one it cannot place, a `tref`, or a `meta` whose `iloc` may point at file
-/// offsets is `Container`. A video `tapt` is scaled with the picture.
+/// The source has one HEVC video track and any number of audio (`mp4a`), timed metadata
+/// (`mebx`) and time code (`tmcd`) tracks, which isobmff copies byte for byte when it can
+/// (`CopiedTrack`), in source order; any other track is `TrackType`. The raw metadata boxes
+/// (`udta`, `meta`, `uuid`) and the `tref` of every track are copied byte for byte where isobmff
+/// places them (`RawHead`); one it cannot place, two `tref` boxes in a track, a `tref` naming a
+/// track the source does not have, or a `meta` whose `iloc` may point at file offsets is
+/// `Container`. A video `tapt` is scaled with the picture.
 ///
 /// A `q` above 100 or an `r` above 2 is `Invalid("params")` before anything is read.
 ///
@@ -134,17 +137,20 @@ pub fn encode_av1<R: Read + Seek, W: Write>(
     // Setup 1-2: the movie and the probe.
     let movie = isobmff::read_movie(sh, &demux, cancel)?;
     let track = probe(&movie)?;
+    // The audio, timed metadata and time code tracks, in source order.
     let sound: Vec<&Track> = movie
         .tracks
         .iter()
-        .filter(|t| &t.handler.0 == b"soun")
+        .filter(|t| &t.handler.0 != b"vide")
         .collect();
     let copied = sound
         .iter()
         .map(|t| {
             let c = CopiedTrack::read(&movie, t, sh, &demux, cancel)?;
-            // The entry the copy carries, one whole `mp4a` box of version 0.
-            mp4a_esds(c.entry()).ok_or(ESDS)?;
+            // The entry an audio copy carries, one whole `mp4a` box of version 0.
+            if &t.handler.0 == b"soun" {
+                mp4a_esds(c.entry()).ok_or(ESDS)?;
+            }
             Ok(c)
         })
         .collect::<Result<Vec<_>, Error>>()?;
@@ -250,14 +256,7 @@ pub fn encode_av1<R: Read + Seek, W: Write>(
     )?)?;
     let bytecap = ByteCap::new(level, size.0, size.1, ts, params.q, params.r)?;
 
-    // Edits: AV1 has no reorder, so delta is 0 (design 7.3).
-    if track
-        .edits
-        .iter()
-        .any(|e| e.rate_integer != 1 || e.rate_fraction != 0)
-    {
-        return Err(Error::Unsupported(Unsupported::EditListRate));
-    }
+    // Edits: AV1 has no reorder, so delta is 0 (design 7.3). The probe refused a rate other than 1.
     let edits = copy_edits(&track.edits, 0, i128::from(p0), p_end, ts, movie.timescale)?;
     let start = u64::try_from(
         i128::from(p0)
@@ -461,8 +460,10 @@ fn threads(max_threads: usize) -> (usize, usize) {
     (d, t.saturating_sub(d).clamp(1, 8))
 }
 
-/// The probe of the movie (fail closed): the one HEVC video track. The audio tracks are checked
-/// by `CopiedTrack::read`.
+/// The probe of the movie (fail closed): the one HEVC video track. The audio (`soun`), timed
+/// metadata (`meta`) and time code (`tmcd`) tracks are checked by `CopiedTrack::read`, and the
+/// `tref` boxes by `RawHead::read`. An edit with a rate other than 1 on any track is
+/// `EditListRate`.
 fn probe(movie: &isobmff::Movie) -> Result<&Track, Error> {
     let mut video = movie.tracks.iter().filter(|t| &t.handler.0 == b"vide");
     let track = video
@@ -474,9 +475,17 @@ fn probe(movie: &isobmff::Movie) -> Result<&Track, Error> {
     if movie
         .tracks
         .iter()
-        .any(|t| !matches!(&t.handler.0, b"vide" | b"soun"))
+        .any(|t| !matches!(&t.handler.0, b"vide" | b"soun" | b"meta" | b"tmcd"))
     {
         return Err(Error::Unsupported(Unsupported::TrackType));
+    }
+    if movie
+        .tracks
+        .iter()
+        .flat_map(|t| &t.edits)
+        .any(|e| e.rate_integer != 1 || e.rate_fraction != 0)
+    {
+        return Err(Error::Unsupported(Unsupported::EditListRate));
     }
     let facts = movie.facts(&REBUILT)?;
     if facts.emsg > 0 || facts.prft > 0 {
@@ -494,8 +503,8 @@ fn probe(movie: &isobmff::Movie) -> Result<&Track, Error> {
         return Err(CONTAINER);
     }
     // The raw boxes are copied where isobmff places them (`RawHead`: the top level, `moov` and
-    // each `trak`). One it cannot place (fragment level, deeper in a `trak`) and `tref` are
-    // never dropped silently.
+    // each `trak`). One it cannot place (fragment level, deeper in a `trak`) is never dropped
+    // silently.
     let raw = |k: &isobmff::FourCc| matches!(&k.0, b"udta" | b"meta" | b"uuid");
     // Any other top-level or `moov` box the writer does not rebuild is never dropped silently.
     let head = movie
@@ -511,11 +520,10 @@ fn probe(movie: &isobmff::Movie) -> Result<&Track, Error> {
         .filter(|(k, _)| raw(k))
         .all(|&(_, e)| placed(&movie.top, e) || placed(&movie.moov, e));
     let traks = movie.tracks.iter().all(|t| {
-        t.raw.tref.is_empty()
-            && t.other_boxes
-                .iter()
-                .filter(|(k, _)| raw(k))
-                .all(|&(_, e)| placed(&t.raw, e))
+        t.other_boxes
+            .iter()
+            .filter(|(k, _)| raw(k))
+            .all(|&(_, e)| placed(&t.raw, e))
     });
     if !(top && traks && movie.frag_meta.is_empty()) {
         return Err(CONTAINER);

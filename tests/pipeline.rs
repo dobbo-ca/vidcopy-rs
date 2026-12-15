@@ -1122,6 +1122,149 @@ fn quicktime_aac_entry_refused() {
     }
 }
 
+/// The track of `m` with handler `kind`, the only one.
+fn handled<'a>(m: &'a isobmff::Movie, kind: &[u8; 4]) -> &'a isobmff::Track {
+    let mut t = m.tracks.iter().filter(|t| &t.handler.0 == kind);
+    let first = t.next().expect("track");
+    assert!(t.next().is_none());
+    first
+}
+
+/// The `tref` boxes of every track of `m`, whole, by track id.
+fn trefs(file: &[u8], m: &isobmff::Movie) -> Vec<(u32, Vec<Vec<u8>>)> {
+    let tref = |t: &isobmff::Track| -> Vec<Vec<u8>> {
+        t.raw
+            .tref
+            .iter()
+            .map(|&e| bytes(file, e).to_vec())
+            .collect()
+    };
+    m.tracks.iter().map(|t| (t.id, tref(t))).collect()
+}
+
+/// `src` copies, and its non-video track of handler `kind` is in the copy as it is in the source:
+/// the same ids, handlers and track order, the `hdlr`, entry and media header bytes, the samples
+/// and durations, the edits and the start, and the `tref` of every track.
+fn other_track_copy(name: &str, src: &[u8], kind: &[u8; 4]) {
+    let file = copy(src, &cap360()).unwrap();
+    keep(name, &file);
+    let cancel = AtomicBool::new(false);
+    let lim = isobmff::Limits::default();
+    let s = isobmff::parse_movie(src, &lim, &cancel).unwrap();
+    let c = isobmff::parse_movie(&file, &lim, &cancel).unwrap();
+    let ids = |m: &isobmff::Movie| -> Vec<(u32, [u8; 4])> {
+        m.tracks.iter().map(|t| (t.id, t.handler.0)).collect()
+    };
+    assert_eq!(ids(&c), ids(&s), "{name}: tracks");
+    assert_eq!(trefs(&file, &c), trefs(src, &s), "{name}: tref");
+    let (st, ct) = (handled(&s, kind), handled(&c, kind));
+    assert_eq!(bytes(&file, ct.hdlr), bytes(src, st.hdlr), "{name}: hdlr");
+    assert_eq!(ct.entries.len(), 1, "{name}: entries");
+    assert_eq!(
+        bytes(&file, ct.entries[0].range),
+        bytes(src, st.entries[0].range),
+        "{name}: entry"
+    );
+    let header = |f: &[u8], t: &isobmff::Track| -> Vec<Vec<u8>> {
+        t.other_boxes
+            .iter()
+            .filter(|(k, _)| matches!(&k.0, b"gmhd" | b"nmhd" | b"sthd"))
+            .map(|&(_, e)| bytes(f, e).to_vec())
+            .collect()
+    };
+    assert_eq!(header(&file, ct), header(src, st), "{name}: media header");
+    let walk = |t: &isobmff::Track, f: &[u8]| -> Vec<isobmff::Sample> {
+        t.samples(Cursor::new(f), &lim, &cancel)
+            .map(Result::unwrap)
+            .collect()
+    };
+    let (ss, cs) = (walk(st, src), walk(ct, &file));
+    // The source track as ffmpeg writes it (a box dump of the source time code track).
+    eprintln!(
+        "{name}: {} edits {:?}, mdhd timescale {}, movie timescale {}, samples {:?}",
+        String::from_utf8_lossy(kind),
+        st.edits,
+        st.timescale,
+        s.timescale,
+        ss.iter()
+            .map(|x| (x.dts, x.duration, x.range.length))
+            .collect::<Vec<_>>()
+    );
+    assert_eq!(cs.len(), ss.len(), "{name}: samples");
+    for (x, y) in cs.iter().zip(&ss) {
+        assert_eq!(bytes(&file, x.range), bytes(src, y.range), "{name}: sample");
+        assert_eq!(x.duration, y.duration, "{name}: duration");
+        assert_eq!(x.dts, y.dts, "{name}: dts");
+    }
+    assert_eq!(ct.edits, st.edits, "{name}: edits");
+}
+
+/// `tc.mov` with its `tmcd` track's `hdlr` subtype and entry type set.
+fn retyped(src: &[u8], handler: &[u8; 4], entry: &[u8; 4]) -> Vec<u8> {
+    let lim = isobmff::Limits::default();
+    let m = isobmff::parse_movie(src, &lim, &AtomicBool::new(false)).unwrap();
+    let t = handled(&m, b"tmcd");
+    let mut out = src.to_vec();
+    let h = t.hdlr.offset as usize + 16;
+    out[h..h + 4].copy_from_slice(handler);
+    let e = t.entries[0].range.offset as usize + 4;
+    out[e..e + 4].copy_from_slice(entry);
+    out
+}
+
+#[test]
+fn time_code_and_timed_metadata_copied() {
+    let _g = serial();
+    let src = fixture("tc.mov");
+    let lim = isobmff::Limits::default();
+    let m = isobmff::parse_movie(&src, &lim, &AtomicBool::new(false)).unwrap();
+    let video = handled(&m, b"vide");
+    assert_eq!(video.raw.tref.len(), 1, "the video tref");
+    let tref = bytes(&src, video.raw.tref[0]);
+    assert_eq!(&tref[12..16], b"tmcd", "the reference type");
+    assert_eq!(handled(&m, b"tmcd").entries[0].kind.0, *b"tmcd");
+    other_track_copy("tc.mov", &src, b"tmcd");
+    // The same track as timed metadata: handler `meta`, a `mebx` entry.
+    let mebx = retyped(&src, b"meta", b"mebx");
+    other_track_copy("tc_mebx.mov", &mebx, b"meta");
+}
+
+#[test]
+fn other_tracks_refused() {
+    let _g = serial();
+    let src = fixture("tc.mov");
+    let lim = isobmff::Limits::default();
+    let m = isobmff::parse_movie(&src, &lim, &AtomicBool::new(false)).unwrap();
+    // The video tref names track 99, which the source does not have.
+    let mut missing = src.clone();
+    let at = handled(&m, b"vide").raw.tref[0].offset as usize + 16;
+    missing[at..at + 4].copy_from_slice(&99u32.to_be_bytes());
+    // A rate-2 edit on the audio track (the first edit of its `elst`), which isobmff alone
+    // would refuse as `"edit list"`.
+    let aac = fixture("aac_v1.mov");
+    let a = isobmff::parse_movie(&aac, &lim, &AtomicBool::new(false)).unwrap();
+    let t = sound(&a);
+    let (from, to) = (t.tkhd.offset as usize, t.hdlr.offset as usize);
+    let p = from + aac[from..to].windows(4).position(|w| w == b"elst").unwrap();
+    let mut rate2 = aac.clone();
+    let r = p + if aac[p + 4] == 1 { 28 } else { 20 };
+    rate2[r..r + 2].copy_from_slice(&2u16.to_be_bytes());
+    let cases = [
+        (retyped(&src, b"meta", b"mett"), Unsupported::TrackType),
+        (retyped(&src, b"tmcd", b"tc64"), Unsupported::TrackType),
+        (retyped(&src, b"text", b"tmcd"), Unsupported::TrackType),
+        (missing, Unsupported::Container),
+        (rate2, Unsupported::EditListRate),
+    ];
+    for (i, (f, code)) in cases.into_iter().enumerate() {
+        assert_eq!(
+            copy(&f, &cap360()).err(),
+            Some(Error::Unsupported(code)),
+            "case {i}"
+        );
+    }
+}
+
 #[test]
 fn tapt_scaled_with_the_picture() {
     let _g = serial();

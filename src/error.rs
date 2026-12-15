@@ -58,11 +58,13 @@ pub enum Unsupported {
     MetadataSize,
     /// A sample entry child outside the allow-list, an entry size other than the SPS size, or
     /// `hvcC` bytes 1..13 (profile space, tier, `general_profile_idc`, compatibility flags,
-    /// constraint flags, `general_level_idc`) other than the SPS's.
+    /// constraint flags, `general_level_idc`) other than the SPS's; a timed metadata or time code
+    /// track with other than one sample entry.
     SampleEntryBox,
     /// A `clap`, `tapt` or aperture that cannot be scaled.
     ApertureBox,
-    /// A track other than one video track and audio tracks.
+    /// A track other than one video track and audio, timed metadata (`meta` with a `mebx`
+    /// entry) and time code (`tmcd` with a `tmcd` entry) tracks.
     TrackType,
     /// An audio sample entry the copy does not carry, with the reason: `"sample entry"` (not
     /// `mp4a`), `"sample entries"` (not one), `"wave"` (a `wave` in a version 0 entry), `"chan"`
@@ -110,6 +112,8 @@ impl From<isobmff::Error> for Error {
             E::Unsupported(what) => match what {
                 "edit list" => unsupported(Unsupported::EditList),
                 "tapt" => unsupported(Unsupported::ApertureBox),
+                "track entries" => unsupported(Unsupported::SampleEntryBox),
+                "track entry" => unsupported(Unsupported::TrackType),
                 "sample entry" | "sample entries" | "wave" | "chan" => {
                     unsupported(Unsupported::AudioCodec(what))
                 }
@@ -258,6 +262,13 @@ mod tests {
             (E::Unsupported("cmov"), code(Unsupported::Container)),
             (E::Unsupported("track box"), code(Unsupported::Container)),
             (E::Unsupported("handler"), code(Unsupported::Container)),
+            (E::Unsupported("tref"), code(Unsupported::Container)),
+            (E::Unsupported("tref id"), code(Unsupported::Container)),
+            (
+                E::Unsupported("track entries"),
+                code(Unsupported::SampleEntryBox),
+            ),
+            (E::Unsupported("track entry"), code(Unsupported::TrackType)),
             (E::NoMoov, code(Unsupported::Container)),
             (
                 E::LimitExceeded(isobmff::Limit::Alloc),

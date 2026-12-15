@@ -206,10 +206,17 @@ frag="-movflags +empty_moov+default_base_moof+skip_trailer -frag_duration 100000
 ff -i aac_v1.mov -map 0 -c copy $frag $quick raw_v1.mov
 ff -i aac6_v1.mov -map 0 -c copy $frag $quick raw6_v1.mov
 
+# Time code: ffmpeg's MOV muxer writes a tmcd track (handler tmcd, a tmcd entry, gmhd with tcmi)
+# and a video tref of type tmcd for -timecode. 320x180 at 30, 1 s, all intra, no audio.
+ff -f lavfi -i testsrc2=size=320x180:rate=30 -frames:v 30 -pix_fmt yuv420p \
+	-c:v libx265 -preset fast $ffbt709 -x265-params "$one:$bt709:keyint=1:bframes=0" \
+	-timecode 01:00:00:00 $mux tc.mov
+
 files="m4.mov m4a.mov hdr.mov pq.mov unspec.mov two_video.mov audio.mov"
 files="$files m4_full.mp4 m4a_full.mp4 m4_8s.mov tapt.mov hdr_boxes.mov"
 files="$files bt601_625.mov bt601_525.mov pq_sei.mov pq_boxes.mov pq_boxes_differ.mov"
 files="$files pq_mdcv_differ.mov aac_v1.mov aac6_v1.mov aac_late.mov raw_v1.mov raw6_v1.mov"
+files="$files tc.mov"
 echo "fixture SHA-256 (tests/fixtures/SHA256SUMS):"
 # shellcheck disable=SC2086
 sha256sum $files
