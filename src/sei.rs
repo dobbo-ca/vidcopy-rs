@@ -13,6 +13,7 @@ use av1::Metadata;
 use hevc::SeiMessage;
 
 use crate::{Error, Unsupported};
+use std::collections::HashSet;
 
 const SEI: Error = Error::Unsupported(Unsupported::Sei);
 const MDCV: Error = Error::Malformed("sei: mdcv");
@@ -51,6 +52,7 @@ impl State {
     pub fn update(&mut self, sei: &[SeiMessage]) -> Result<Vec<Metadata>, Error> {
         let mut next = self.clone();
         let mut own = Vec::new();
+        let mut seen = HashSet::new();
         for m in sei {
             match m.payload_type {
                 0 | 1 | 3 | 6 | 129 | 130 | 132 => {}
@@ -74,9 +76,8 @@ impl State {
                 5 | 136 => {
                     // x265 with repeat-headers puts its info SEI in the hvcC and in band in
                     // the first access unit: one message, carried once.
-                    let p = private(m)?;
-                    if !own.contains(&p) {
-                        own.push(p);
+                    if seen.insert((m.payload_type, m.payload.as_slice())) {
+                        own.push(private(m)?);
                     }
                 }
                 4 if m.payload.starts_with(&DOLBY_T35) => {
@@ -347,8 +348,8 @@ mod tests {
             .update(&[
                 sei(5, &[7, 7]),
                 sei(137, &bt2020_1000()),
-                sei(5, &[7, 7]),
                 sei(5, &[8]),
+                sei(5, &[7, 7]),
                 sei(136, &[2]),
                 sei(136, &[2]),
             ])

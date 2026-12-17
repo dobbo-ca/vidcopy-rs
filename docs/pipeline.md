@@ -220,8 +220,8 @@ picture.
 **Order in a frame.** MDCV, CLL, then the private messages: 147 and 148 in effect first, then
 this picture's 5 and 136 in bitstream order. An exact repeat of a 5 or 136 message on one
 picture is carried once, at the place of the first; the same bytes on a later picture are that
-picture's own message and are carried there (the shared design rule "Exact repeat on one
-picture", vidcopy-design.md, 2026-12-17, which the gate follows too). x265 with
+picture's own message and are carried there (the design rule "Exact repeat on one picture" of
+2026-12-17, shared with the gate and kept outside this repository). x265 with
 `repeat-headers` (on whenever `master-display` or `max-cll` is set) writes its info SEI (5, about
 2.4 KB) in the `hvcC` and again in band in the first access unit, and the decoder gives the first
 picture both. Carried twice, it took about 4.8 KB of the first frame's byte-rate share and
