@@ -41,7 +41,8 @@ impl State {
     /// the metadata OBUs of that picture's AV1 frame, which the caller discards for a dropped
     /// picture: MDCV, CLL, then the private messages, the persisting ones in effect (147, 148)
     /// first, then the others of this picture in bitstream order. An exact repeat of a 5 or 136
-    /// message on one picture is carried once.
+    /// message on one picture is carried once; on a later picture it is that picture's own
+    /// (docs/pipeline.md, the shared rule "Exact repeat on one picture").
     ///
     /// Errors: a type outside the table is `Unsupported(Sei)`, a Dolby Vision T.35 message
     /// `Unsupported(DolbyVision)`, an MDCV value AV1 cannot hold (a chromaticity of 50000 or
@@ -359,5 +360,8 @@ mod tests {
             md(6, &[136, 2]),
         ];
         assert_eq!(got, want);
+        // The same bytes on a later picture are that picture's own message.
+        let got = s.update(&[sei(5, &[7, 7])]).unwrap();
+        assert_eq!(got, vec![md(2, &bt2020_1000_av1()), md(6, &[5, 7, 7])]);
     }
 }
