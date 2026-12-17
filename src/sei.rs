@@ -9,11 +9,12 @@
 //! - 137, 144, 147 and 148 persist: every kept frame is a key frame, so it carries the latest
 //!   message of each, dropped pictures included.
 
+use std::collections::HashSet;
+
 use av1::Metadata;
 use hevc::SeiMessage;
 
 use crate::{Error, Unsupported};
-use std::collections::HashSet;
 
 const SEI: Error = Error::Unsupported(Unsupported::Sei);
 const MDCV: Error = Error::Malformed("sei: mdcv");
