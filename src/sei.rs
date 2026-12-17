@@ -40,7 +40,8 @@ impl State {
     /// Takes the SEI messages of the next picture in output order, kept or dropped, and returns
     /// the metadata OBUs of that picture's AV1 frame, which the caller discards for a dropped
     /// picture: MDCV, CLL, then the private messages, the persisting ones in effect (147, 148)
-    /// first, then the others of this picture in bitstream order.
+    /// first, then the others of this picture in bitstream order. An exact repeat of a 5 or 136
+    /// message on one picture is carried once.
     ///
     /// Errors: a type outside the table is `Unsupported(Sei)`, a Dolby Vision T.35 message
     /// `Unsupported(DolbyVision)`, an MDCV value AV1 cannot hold (a chromaticity of 50000 or
@@ -69,7 +70,14 @@ impl State {
                 }
                 147 => next.alternative_transfer = Some(private(m)?),
                 148 => next.ambient_viewing = Some(private(m)?),
-                5 | 136 => own.push(private(m)?),
+                5 | 136 => {
+                    // x265 with repeat-headers puts its info SEI in the hvcC and in band in
+                    // the first access unit: one message, carried once.
+                    let p = private(m)?;
+                    if !own.contains(&p) {
+                        own.push(p);
+                    }
+                }
                 4 if m.payload.starts_with(&DOLBY_T35) => {
                     return Err(Error::Unsupported(Unsupported::DolbyVision));
                 }
@@ -327,5 +335,29 @@ mod tests {
         let before = s.clone();
         assert_eq!(s.update(&[sei(144, &[9, 9, 9, 9]), sei(45, &[])]), Err(SEI));
         assert_eq!(s, before);
+    }
+
+    /// The x265 info SEI of the `hvcC` and the same message in band on picture 0 (repeat-headers)
+    /// are one message; different 5 and 136 messages all stay, in bitstream order.
+    #[test]
+    fn exact_repeat_carried_once() {
+        let mut s = State::default();
+        let got = s
+            .update(&[
+                sei(5, &[7, 7]),
+                sei(137, &bt2020_1000()),
+                sei(5, &[7, 7]),
+                sei(5, &[8]),
+                sei(136, &[2]),
+                sei(136, &[2]),
+            ])
+            .unwrap();
+        let want = vec![
+            md(2, &bt2020_1000_av1()),
+            md(6, &[5, 7, 7]),
+            md(6, &[5, 8]),
+            md(6, &[136, 2]),
+        ];
+        assert_eq!(got, want);
     }
 }

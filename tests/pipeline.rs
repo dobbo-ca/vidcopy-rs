@@ -380,6 +380,13 @@ fn pq_hdr10_metadata() {
             assert_eq!(md(2).unwrap().payload, mdcv, "{name}");
             assert_eq!(md(1).unwrap().payload, [0x03, 0xe8, 0x01, 0x90], "{name}");
         }
+        // x265 repeat-headers: the info SEI of the hvcC and of access unit 0 is one message.
+        let udu = frames[0]
+            .metadata
+            .iter()
+            .filter(|m| m.metadata_type == 6 && m.payload.first() == Some(&5))
+            .count();
+        assert_eq!(udu, 1, "{name}");
         if name == "pq_boxes.mov" {
             let src = entry_hdr_boxes(&fixture(name));
             assert_eq!(src[1][8..], [0x03, 0xe8, 0x01, 0x90], "source clli");
