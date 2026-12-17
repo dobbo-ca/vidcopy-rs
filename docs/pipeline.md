@@ -221,10 +221,11 @@ picture.
 this picture's 5 and 136 in bitstream order. An exact repeat of a 5 or 136 message on one
 picture is carried once, at the place of the first; the same bytes on a later picture are that
 picture's own message and are carried there (the shared design rule "Exact repeat on one
-picture", vidcopy-design.md, 2026-12-17, which the gate follows too). x265 with `repeat-headers` (on whenever `master-display` or `max-cll` is
-set) writes its info SEI (5, about 2.4 KB) in the `hvcC` and again in band in the first access
-unit, and the decoder gives the first picture both. Carried twice, it took about 4.8 KB of the
-first frame's byte-rate share and dropped that frame to the bottom of the quality ladder.
+picture", vidcopy-design.md, 2026-12-17, which the gate follows too). x265 with
+`repeat-headers` (on whenever `master-display` or `max-cll` is set) writes its info SEI (5, about
+2.4 KB) in the `hvcC` and again in band in the first access unit, and the decoder gives the first
+picture both. Carried twice, it took about 4.8 KB of the first frame's byte-rate share and
+dropped that frame to the bottom of the quality ladder.
 
 **MDCV.** H.265 D.2.28 gives the three primaries in the order green, blue, red (D.3.28, as SMPTE
 ST 2086 recommends), then the white point, each `x, y` in units of 0.00002 (`u(16)`), then the
