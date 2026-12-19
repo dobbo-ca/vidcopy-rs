@@ -173,11 +173,11 @@ fn base_q_idx(s: &[u8]) -> u8 {
     }
 }
 
-/// The quality steps of an 8-bit 4:2:0 copy at `q` 85 and their `base_q_idx`: av1's
-/// `255 - (255 - 45) * q / 85` (`src/enc/api.rs`): 85 -> 255 - 210 = 45; 70 -> 255 - 14,700 / 85
-/// = 255 - 172 = 83; 55 -> 255 - 11,550 / 85 = 255 - 135 = 120; 40 -> 255 - 8,400 / 85 = 255 -
-/// 98 = 157; 25 -> 255 - 5,250 / 85 = 255 - 61 = 194.
-const STEPS: [(u8, u8); 5] = [(85, 45), (70, 83), (55, 120), (40, 157), (25, 194)];
+/// The quality steps of an 8-bit 4:2:0 copy at `q` 75 (the default) and their `base_q_idx`:
+/// av1's `255 - (255 - 45) * q / 85` (`src/enc/api.rs`): 75 -> 255 - 15,750 / 85 = 255 - 185 =
+/// 70; 60 -> 255 - 12,600 / 85 = 255 - 148 = 107; 45 -> 255 - 9,450 / 85 = 255 - 111 = 144;
+/// 30 -> 255 - 6,300 / 85 = 255 - 74 = 181; 15 -> 255 - 3,150 / 85 = 255 - 37 = 218.
+const STEPS: [(u8, u8); 5] = [(75, 70), (60, 107), (45, 144), (30, 181), (15, 218)];
 
 /// Prints the step histogram of a copy; every frame is at one of the five steps.
 fn steps(name: &str, q_idx: &[u8]) {

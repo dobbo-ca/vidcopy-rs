@@ -95,8 +95,8 @@ that make the peak.
 The negative fixtures give their codes, and a `max_alloc` below 768 MiB is `LimitExceeded`
 with nothing written. For `m4.mov` and `m4a.mov` (and the `_full` pair)
 every frame's `base_q_idx` (read from the frame header, which av1 does not expose) must be one
-of the five ladder steps at `q` 85 (av1's map `255 - 210 * q / 85`: 45, 83, 120, 157, 194), and
-the test prints `m4a steps: q85=N q70=N q55=N q40=N q25=N lowered=N` (and the same for `m4`).
+of the five ladder steps at `q` 75, the default (av1's map `255 - 210 * q / 85`: 70, 107, 144, 181, 218), and
+the test prints `m4a steps: q75=N q60=N q45=N q30=N q15=N lowered=N` (and the same for `m4`).
 
 ## macOS
 
