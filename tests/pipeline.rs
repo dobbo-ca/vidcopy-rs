@@ -12,7 +12,9 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Mutex, MutexGuard};
 
-use vidcopy::{Error, Limits, Params, Unsupported, encode_av1, rate};
+use vidcopy::{
+    Error, Keep, KeepStage, Limits, Params, Unsupported, encode_av1, encode_av1_unchecked, rate,
+};
 
 /// The heap in use and its peak, in bytes.
 static CURRENT: AtomicUsize = AtomicUsize::new(0);
@@ -86,17 +88,21 @@ fn cap360() -> Params {
     }
 }
 
-/// The stored copy of `src`: head, then body.
+/// The stored copy of `src`: head, then body, without the keep check (`encode_av1_unchecked`):
+/// these tests check the structure of a copy, and a small source's copy may save less than 20%
+/// (`keep_original_under_20_percent`). The reported size is the stored length.
 fn copy(src: &[u8], params: &Params) -> Result<Vec<u8>, Error> {
     let mut body = Vec::new();
-    let head = encode_av1(
+    let c = encode_av1_unchecked(
         Cursor::new(src),
         &mut body,
         params,
         &Limits::default(),
         &AtomicBool::new(false),
     )?;
-    Ok([head, body].concat())
+    let len = (c.head.len() + body.len()) as u64;
+    assert_eq!(c.bytes, len, "reported bytes");
+    Ok([c.head, body].concat())
 }
 
 /// The kept presentation times of the source's video track, by `rate::plan`.
@@ -1360,10 +1366,10 @@ fn peak(name: &str) -> (usize, Vec<u8>) {
     let cap = body.capacity();
     let base = CURRENT.load(Ordering::Relaxed);
     PEAK.store(base, Ordering::Relaxed);
-    let head = encode_av1(Cursor::new(&src), &mut body, &params, &limits, &cancel).unwrap();
+    let c = encode_av1_unchecked(Cursor::new(&src), &mut body, &params, &limits, &cancel).unwrap();
     let peak = PEAK.load(Ordering::Relaxed).saturating_sub(base);
     assert_eq!(body.capacity(), cap, "the body buffer grew");
-    (peak, [head, body].concat())
+    (peak, [c.head, body].concat())
 }
 
 #[test]
@@ -1451,4 +1457,50 @@ fn encode_share_at_4096x2176() {
     let bytes = r.unwrap().sample().len();
     eprintln!("4096x2176 encode: peak heap {peak} B, sample {bytes} B");
     assert!((136 << 20..=160 << 20).contains(&peak), "peak {peak} B");
+}
+
+/// The copy of `src` with the keep check, and the body it wrote.
+fn checked(src: &[u8]) -> (Result<vidcopy::Copied, Error>, Vec<u8>) {
+    let mut body = Vec::new();
+    let r = encode_av1(
+        Cursor::new(src),
+        &mut body,
+        &cap360(),
+        &Limits::default(),
+        &AtomicBool::new(false),
+    );
+    (r, body)
+}
+
+/// A copy that saves less than 20% of the source file is `KeepOriginal` with the byte counts:
+/// at `Speed::Fast` and `q` 75 `aac_v1.mov` (180,925 B) copies to 192,465 B and `aac_late.mov`
+/// (261,546 B) to 280,545 B.
+#[test]
+fn keep_original_under_20_percent() {
+    let _g = serial();
+    for name in ["aac_v1.mov", "aac_late.mov"] {
+        let src = fixture(name);
+        let want = Keep {
+            stage: KeepStage::Measured,
+            source_bytes: src.len() as u64,
+            copy_bytes: copy(&src, &cap360()).unwrap().len() as u64,
+        };
+        assert!(
+            5 * want.copy_bytes > 4 * want.source_bytes,
+            "{name}: {want:?}"
+        );
+        assert_eq!(checked(&src).0, Err(Error::KeepOriginal(want)), "{name}");
+    }
+}
+
+/// A copy that saves more than 20% is returned, and its reported size is the stored length.
+#[test]
+fn copy_reports_its_bytes() {
+    let _g = serial();
+    let src = fixture("m4a.mov");
+    let (r, body) = checked(&src);
+    let c = r.unwrap();
+    assert_eq!(c.bytes, (c.head.len() + body.len()) as u64);
+    let source = src.len() as u64;
+    assert!(5 * c.bytes <= 4 * source, "{} of {source}", c.bytes);
 }

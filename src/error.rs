@@ -18,6 +18,28 @@ pub enum Error {
     /// The source breaks its format, or a crate rejected what vidcopy gave it (a bug). The
     /// detail is a static token of the crate that found it, or vidcopy's own.
     Malformed(&'static str),
+    /// The copy saves less than 20% of the source's bytes (`keep_check`): keep the original and
+    /// discard the copy. Not an [`Unsupported`] code and not retried automatically: the same
+    /// source gives the same copy, so a later `q` or `r` is the caller's decision.
+    KeepOriginal(Keep),
+}
+
+/// The byte counts behind [`Error::KeepOriginal`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Keep {
+    /// Where the check ran.
+    pub stage: KeepStage,
+    /// The source file's length in bytes.
+    pub source_bytes: u64,
+    /// The copy's length in bytes (one copy; each copy is checked on its own).
+    pub copy_bytes: u64,
+}
+
+/// Where a keep-original check ran.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum KeepStage {
+    /// After the copy was written, on its real size.
+    Measured,
 }
 
 /// The unsupported-source codes.
@@ -93,8 +115,33 @@ impl fmt::Display for Error {
             Self::Cancelled => f.write_str("vidcopy: cancelled"),
             Self::Io(kind) => write!(f, "vidcopy: i/o error: {kind}"),
             Self::Malformed(what) => write!(f, "vidcopy: malformed: {what}"),
+            Self::KeepOriginal(k) => write!(
+                f,
+                "vidcopy: keep original: {:?}: {} of {} bytes",
+                k.stage, k.copy_bytes, k.source_bytes
+            ),
         }
     }
+}
+
+/// The 20% rule: `Err(KeepOriginal)` when the copy saves less than 20% of the source's bytes,
+/// that is when `5 * copy_bytes > 4 * source_bytes`; a copy at exactly 80% passes. `copy_bytes`
+/// is the bytes of one copy: each copy is checked on its own. Pure and allocation free, so it
+/// takes no [`Limits`](crate::Limits), like `timing::end` and `scale::size`.
+///
+/// # Errors
+///
+/// [`Error::KeepOriginal`] with [`KeepStage::Measured`].
+pub fn keep_check(source_bytes: u64, copy_bytes: u64) -> Result<(), Error> {
+    let (c, s) = (u128::from(copy_bytes), u128::from(source_bytes));
+    if c.saturating_mul(5) > s.saturating_mul(4) {
+        return Err(Error::KeepOriginal(Keep {
+            stage: KeepStage::Measured,
+            source_bytes,
+            copy_bytes,
+        }));
+    }
+    Ok(())
 }
 
 impl std::error::Error for Error {}
@@ -213,6 +260,47 @@ mod tests {
 
     fn code(c: Unsupported) -> Error {
         Error::Unsupported(c)
+    }
+
+    fn keep(source_bytes: u64, copy_bytes: u64) -> Result<(), Error> {
+        Err(Error::KeepOriginal(Keep {
+            stage: KeepStage::Measured,
+            source_bytes,
+            copy_bytes,
+        }))
+    }
+
+    #[test]
+    fn keep_check_boundaries() {
+        // Exactly 80% passes; one byte more keeps the original.
+        assert_eq!(keep_check(100, 80), Ok(()));
+        assert_eq!(keep_check(100, 81), keep(100, 81));
+        assert_eq!(keep_check(1_000_000, 800_000), Ok(()));
+        assert_eq!(keep_check(1_000_000, 800_001), keep(1_000_000, 800_001));
+        // 80% of 101 is 80.8: 80 passes, 81 keeps.
+        assert_eq!(keep_check(101, 80), Ok(()));
+        assert_eq!(keep_check(101, 81), keep(101, 81));
+        // No source bytes: only an empty copy passes.
+        assert_eq!(keep_check(0, 0), Ok(()));
+        assert_eq!(keep_check(0, 1), keep(0, 1));
+        // No overflow at the top of `u64`.
+        assert_eq!(keep_check(u64::MAX, u64::MAX), keep(u64::MAX, u64::MAX));
+        assert_eq!(keep_check(u64::MAX, 0), Ok(()));
+        assert_eq!(keep_check(0, u64::MAX), keep(0, u64::MAX));
+        let eighty = u64::MAX / 5 * 4;
+        assert_eq!(keep_check(u64::MAX / 5 * 5, eighty), Ok(()));
+        assert_eq!(
+            keep_check(u64::MAX / 5 * 5, eighty + 1),
+            keep(u64::MAX / 5 * 5, eighty + 1)
+        );
+    }
+
+    #[test]
+    fn keep_original_display() {
+        assert_eq!(
+            keep(100, 81).unwrap_err().to_string(),
+            "vidcopy: keep original: Measured: 81 of 100 bytes"
+        );
     }
 
     #[test]
