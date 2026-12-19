@@ -41,7 +41,7 @@ pub use pipeline::encode_av1;
 // refuse. Not part of the API.
 #[cfg(feature = "fixtures")]
 #[doc(hidden)]
-pub use pipeline::encode_av1_unchecked;
+pub use pipeline::{encode_av1_capped, encode_av1_unchecked};
 
 /// What the copy is. Only the fields the AV1 copy reads; there is no full-quality option yet.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

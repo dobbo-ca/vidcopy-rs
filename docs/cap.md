@@ -50,7 +50,8 @@ qualities with a share rule; the encoder's own rate cap replaces it.
 
 The record of how often the rate cap lowered a frame is in the frames themselves: a frame coded
 below `q - 15r` has a higher `base_q_idx` (the pipeline tests print the count per copy,
-`docs/testing.md`).
+`docs/testing.md`). A pipeline test sets the encoder's cap to 1,000 bytes a second: the copy is
+`Unsupported(RateCap)` in the first window, with nothing written and most of the source unread.
 
 ## Limits and errors
 

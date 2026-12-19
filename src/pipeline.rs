@@ -114,7 +114,7 @@ pub fn encode_av1<R: Read + Seek, W: Write>(
     limits: &Limits,
     cancel: &AtomicBool,
 ) -> Result<Copied, Error> {
-    let (copy, source_bytes) = encode(src, av1_body, params, limits, cancel)?;
+    let (copy, source_bytes) = encode(src, av1_body, params, limits, cancel, None)?;
     keep_check(source_bytes, copy.bytes)?;
     Ok(copy)
 }
@@ -132,16 +132,35 @@ pub fn encode_av1_unchecked<R: Read + Seek, W: Write>(
     limits: &Limits,
     cancel: &AtomicBool,
 ) -> Result<Copied, Error> {
-    encode(src, av1_body, params, limits, cancel).map(|(copy, _)| copy)
+    encode(src, av1_body, params, limits, cancel, None).map(|(copy, _)| copy)
 }
 
-/// The copy and the source file's length.
+/// [`encode_av1_unchecked`] with av1's rate cap at `max_bytes` a second instead of the level's
+/// bitrate, for the rate cap test.
+///
+/// # Errors
+///
+/// As [`encode_av1_unchecked`].
+#[cfg(feature = "fixtures")]
+pub fn encode_av1_capped<R: Read + Seek, W: Write>(
+    src: R,
+    av1_body: W,
+    params: &Params,
+    limits: &Limits,
+    cancel: &AtomicBool,
+    max_bytes: u64,
+) -> Result<Copied, Error> {
+    encode(src, av1_body, params, limits, cancel, Some(max_bytes)).map(|(copy, _)| copy)
+}
+
+/// The copy and the source file's length. `max_bytes` replaces the level's rate cap (tests).
 fn encode<R: Read + Seek, W: Write>(
     src: R,
     av1_body: W,
     params: &Params,
     limits: &Limits,
     cancel: &AtomicBool,
+    max_bytes: Option<u64>,
 ) -> Result<(Copied, u64), Error> {
     if params.q > 100 || params.r > 2 {
         return Err(Error::Invalid("params"));
@@ -391,7 +410,10 @@ fn encode<R: Read + Seek, W: Write>(
         color,
     };
     let quality = u32::from(params.q).saturating_sub(params.r.saturating_mul(15));
-    let max_bytes = u64::from(level.cap_kbps).checked_mul(125).ok_or(TIMING)?;
+    let max_bytes = match max_bytes {
+        Some(b) => b,
+        None => u64::from(level.cap_kbps).checked_mul(125).ok_or(TIMING)?,
+    };
     let opts = av1::VideoOptions {
         quality: u8::try_from(quality).unwrap_or(0),
         // `Fast` from 2026-12-19 (`Default` before).

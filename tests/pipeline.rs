@@ -14,7 +14,8 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Mutex, MutexGuard};
 
 use vidcopy::{
-    Error, Keep, KeepStage, Limits, Params, Unsupported, encode_av1, encode_av1_unchecked, rate,
+    Error, Keep, KeepStage, Limits, Params, Unsupported, encode_av1, encode_av1_capped,
+    encode_av1_unchecked, rate,
 };
 
 /// The heap in use and its peak, in bytes.
@@ -1527,6 +1528,47 @@ fn cancel_after_three_frames() {
     };
     let r = encode_av1(reader, io::sink(), &cap360(), &Limits::default(), &cancel);
     assert_eq!(r, Err(Error::Cancelled));
+}
+
+/// A reader that counts the bytes the copy reads.
+struct ReadCount<'a> {
+    inner: Cursor<&'a [u8]>,
+    n: usize,
+}
+
+impl Read for ReadCount<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let k = self.inner.read(buf)?;
+        self.n += k;
+        Ok(k)
+    }
+}
+
+impl Seek for ReadCount<'_> {
+    fn seek(&mut self, pos: SeekFrom) -> io::Result<u64> {
+        self.inner.seek(pos)
+    }
+}
+
+/// av1's rate cap at 1,000 bytes a second breaks the first 1 s window of the 8 s source at every
+/// quality tried: `RateCap`. The writer writes a fragment only at a cut (the first at 2 s) or at
+/// the end, so the body is empty; and the copy stops there, having read less than half the
+/// source (a whole copy reads every sample).
+#[test]
+fn rate_cap_stops_early() {
+    let _g = serial();
+    let src = fixture("m4_8s.mov");
+    let mut reader = ReadCount {
+        inner: Cursor::new(src.as_slice()),
+        n: 0,
+    };
+    let mut body = Vec::new();
+    let (limits, cancel) = (Limits::default(), AtomicBool::new(false));
+    let r = encode_av1_capped(&mut reader, &mut body, &cap360(), &limits, &cancel, 1000);
+    assert_eq!(r, Err(Error::Unsupported(Unsupported::RateCap)));
+    assert!(body.is_empty(), "{} body bytes", body.len());
+    let (read, len) = (reader.n, src.len());
+    assert!(read < len / 2, "read {read} of {len} bytes");
 }
 
 /// The peak heap of a copy of `name` above the heap in use before it, and the copy. The body

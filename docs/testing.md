@@ -36,7 +36,7 @@ every GitHub-hosted x86-64 runner has FMA, so CI runs one variant. Nothing is do
 | `aac_late.mov` | `aac_v1.mov` at 45 frames, the audio 521.333 ms late: an empty edit of 500 ms, then media time 0 | the same; the copy keeps the source's edit list, the empty edit of 500 ms included, and the samples keep their times |
 | `raw_v1.mov`, `raw6_v1.mov` | `aac_v1.mov` and `aac6_v1.mov` stream-copied to fragmented MOV | the macOS job's report only (below) |
 | `tc.mov` | 320x180 at 30, 1 s, all intra, `-timecode 01:00:00:00`: ffmpeg's MOV muxer writes a `tmcd` track (a `tmcd` entry, `gmhd`) and a video `tref` of type `tmcd` | the copy has the same track ids, handlers and order, and the `tref` of every track, the `tmcd` `hdlr`, entry, media header, samples, durations, decode times and edits of the source; the same with the `tmcd` track retyped as a `meta` track with a `mebx` entry. Refused: a `meta` track with a `mett` entry, a `tmcd` track with a `tc64` entry, a track of handler `text` (`TrackType`); the video `tref` naming track 99 (`Container`). `aac_v1.mov` with a rate-2 audio edit is `EditListRate` |
-| `m4_8s.mov` | `m4.mov` at 8 s (480 frames) | peak heap within 10% of `m4.mov`'s; 4 fragments |
+| `m4_8s.mov` | `m4.mov` at 8 s (480 frames) | peak heap within 10% of `m4.mov`'s; 4 fragments; at a rate cap of 1,000 bytes a second, `RateCap` with no body written and less than half the source read |
 | `tapt.mov` | 640x360 at 30, 3 frames, 4:3 pixels, so ffmpeg's MOV muxer writes a `tapt` | at a cap of 180, the `tapt` scaled to 320x180 |
 | `hdr_boxes.mov` | `hdr.mov` at 3 frames with Display P3 mastering display SEI, and the same values in the `hvc1` entry's `mdcv` and `clli` (below) | 3 frames; the copy's `mdcv` and `clli` equal the source's |
 | `bt601_625.mov` | 320x180 at 30, 3 frames, 8-bit BT.601 625-line (primaries 5, transfer 6, matrix 5) | 3 frames, codes 5, 6, 5 |
@@ -95,6 +95,11 @@ end of sequence, a CRC of 5 or 2 bytes, `hash_type` 3, and a CRC one byte past t
 messages. Hashes of all three types with a repeat, and a hash in the `hvcC`, copy.
 Cancel set when the copy seeks to the third video sample of `m4_full.mp4` is `Cancelled`. The peak heap of the `m4.mov` and `m4_8s.mov`
 copies (body to a buffer reserved up front) is within 10%, and the 8 s copy has 4 fragments.
+A copy of `m4_8s.mov` through `encode_av1_capped` (a `fixtures`-feature function, hidden from
+the docs, that sets av1's rate cap to 1,000 bytes a second) is `Unsupported(RateCap)` in the
+first 1 s window: nothing is written to the body (the writer writes a fragment only at a cut,
+the first at 2 s, or at the end), and a reader counting the bytes the copy reads shows less than
+half the source read (a whole copy reads every sample).
 Four 2184x1080 10-bit frames of noise (about the largest default copy), each shifted one chroma
 sample from the last, encode through av1's `VideoEncoder` (`Speed::Fast`, `q` 75, 8 threads,
 key interval 60, without the copy's rate cap): a key frame, two inter frames and a key frame
