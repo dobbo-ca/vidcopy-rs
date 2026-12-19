@@ -89,14 +89,14 @@ messages. Hashes of all three types with a repeat, and a hash in the `hvcC`, cop
 Cancel set when the copy seeks to the third video sample of `m4_full.mp4` is `Cancelled`. The peak heap of the `m4.mov` and `m4_8s.mov`
 copies (body to a buffer reserved up front) is within 10%, and the 8 s copy has 4 fragments.
 One 4096x2176 10-bit frame of noise, whose chroma makes the encoder split down to 8x8 blocks,
-encodes at the default speed with 8 threads inside the 160 MiB encode share; its peak heap is at
+encodes at av1 `Speed::Default` (above the copy's `Fast`) with 8 threads inside the 160 MiB encode share; its peak heap is at
 least 136 MiB (16x16 blocks give about 123 MiB), so the test has the block records
 that make the peak.
 The negative fixtures give their codes, and a `max_alloc` below 768 MiB is `LimitExceeded`
 with nothing written. For `m4.mov` and `m4a.mov` (and the `_full` pair)
 every frame's `base_q_idx` (read from the frame header, which av1 does not expose) must be one
-of the five ladder steps at `q` 85 (av1's map `255 - 210 * q / 85`: 45, 83, 120, 157, 194), and
-the test prints `m4a steps: q85=N q70=N q55=N q40=N q25=N lowered=N` (and the same for `m4`).
+of the five ladder steps at `q` 75, the default (av1's map `255 - 210 * q / 85`: 70, 107, 144, 181, 218), and
+the test prints `m4a steps: q75=N q60=N q45=N q30=N q15=N lowered=N` (and the same for `m4`).
 
 ## macOS
 

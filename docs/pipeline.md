@@ -19,7 +19,7 @@ tree holds one isobmff copy and a demux fix reaches every crate at once.
 
 | Type | Fields | Default |
 |---|---|---|
-| `Params` | `short_side_cap: Option<u32>`, `full_frame_rate: bool`, `q: u8` (`0..=100`), `r: u32` (`0..=2`) | `Some(1080)`, `false`, 85, 0 |
+| `Params` | `short_side_cap: Option<u32>`, `full_frame_rate: bool`, `q: u8` (`0..=100`), `r: u32` (`0..=2`) | `Some(1080)`, `false`, 75, 0 |
 | `Limits` | `max_alloc: usize`, `max_threads: usize`, `max_fragments: usize` | 1 GiB, the available parallelism (1 when unknown), 43,200 |
 | `Head` | `Vec<u8>`: the `ftyp`, `moov` and `sidx` of the copy | - |
 
@@ -56,7 +56,7 @@ One reader serves every walk; nothing grows with the length of the source.
    decode number of the k-th sample in presentation order (equal times in decode order), or
    `Timing("timing: output order")`, equal times included. Its SEI updates the `sei` state,
    and a dropped picture stops there. A kept one is scaled (none when size and siting are
-   unchanged), encoded all-intra by av1 inside
+   unchanged), encoded all-intra by av1 (`Speed::Fast` from 2026-12-19, `Default` before) inside
    `ByteCap::push` with its metadata OBUs, and pushed to isobmff `MovieWriter`. A fragment is cut
    when `floor((pts - p0) / 2 ts)` changes, `p0` the first kept `pts`. Before the cut, every
    sample of a copied track whose decode time is before the new fragment's first `pts` (each in its own
