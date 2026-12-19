@@ -55,9 +55,9 @@ pub enum Unsupported {
     Timing(&'static str),
     /// No video track, or a video track with no samples.
     VideoTrackCount,
-    /// An AV1 copy frame fits neither the level's bitrate cap nor its compressed-size bound at
-    /// any step of the quality ladder, or the fallback step no longer fits when encoded again
-    /// (`docs/cap.md`).
+    /// An AV1 copy frame breaks the level's bitrate cap at every quality the encoder tries
+    /// (`q - 15r` for gate retry `r`, then 15 and 30 below it), or the frame it kept breaks the
+    /// compressed-size bound or the 1 s window (`docs/cap.md`).
     RateCap,
     /// An SEI message the copy does not carry (`docs/pipeline.md`).
     Sei,
@@ -220,8 +220,8 @@ impl From<hevc::Error> for Error {
 }
 
 impl From<av1::Error> for Error {
-    /// vidcopy only encodes, so every error other than a level, a limit or the cancel flag is
-    /// a bug: `Malformed`.
+    /// vidcopy only encodes, so every error other than a level, a limit, the rate cap or the
+    /// cancel flag is a bug: `Malformed`.
     fn from(e: av1::Error) -> Self {
         use av1::Error as E;
         match e {
@@ -237,6 +237,7 @@ impl From<av1::Error> for Error {
             | E::Container(what) => Self::Malformed(what),
             E::Truncated => Self::Malformed("truncated"),
             E::InterFrame => Self::Malformed("inter frame"),
+            E::RateCap => unsupported(Unsupported::RateCap),
         }
     }
 }
@@ -443,6 +444,7 @@ mod tests {
             (E::Cancelled, Error::Cancelled),
             (E::InvalidInput("plane"), Error::Malformed("plane")),
             (E::MetadataLimit, Error::Malformed("av1 metadata limit")),
+            (E::RateCap, code(Unsupported::RateCap)),
         ];
         for (from, to) in cases {
             assert_eq!(Error::from(from), to, "{from:?}");

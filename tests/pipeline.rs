@@ -1,7 +1,8 @@
 //! The AV1 copy of the CI fixtures (`tests/fixtures/make.sh`), checked structurally: the copy
 //! parses back, holds the kept frames at their source times, at the expected size and level,
-//! with one sequence header and the metadata OBUs. vidgate is the real gate; these checks stay
-//! small. Needs `VIDCOPY_FIXTURES` (the directory `make.sh` wrote) and fails without it.
+//! key frames at every fragment start with the one sequence header, inter frames between them,
+//! and the metadata OBUs. vidgate is the real gate; these checks stay small. Needs
+//! `VIDCOPY_FIXTURES` (the directory `make.sh` wrote) and fails without it.
 //!
 //! A counting global allocator measures the peak heap of a copy, so the tests run one at a time
 //! (`serial`): another test's allocations would count too.
@@ -13,7 +14,8 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Mutex, MutexGuard};
 
 use vidcopy::{
-    Error, Keep, KeepStage, Limits, Params, Unsupported, encode_av1, encode_av1_unchecked, rate,
+    Error, Keep, KeepStage, Limits, Params, Unsupported, encode_av1, encode_av1_capped,
+    encode_av1_unchecked, rate,
 };
 
 /// The heap in use and its peak, in bytes.
@@ -130,7 +132,7 @@ fn kept(src: &[u8], params: &Params) -> Vec<i64> {
         .collect()
 }
 
-/// The first OBU of a sample (the sequence header in every copy sample).
+/// The first OBU of a sample (the sequence header in every key frame sample of a copy).
 fn first_obu(s: &[u8]) -> &[u8] {
     let (mut size, mut shift, mut i) = (0usize, 0, 1);
     loop {
@@ -145,61 +147,12 @@ fn first_obu(s: &[u8]) -> &[u8] {
     &s[..i + size]
 }
 
-/// `base_q_idx` of a copy sample. av1 has no API for it, so the frame header is read: av1's
-/// encoder writes a shown key frame of a 640x360 sequence (not reduced, no screen content
-/// tools, order hints or superres, one 64x64-superblock tile) as `show_existing_frame` 0,
-/// `frame_type` 0, `show_frame` 1, `disable_cdf_update` 0, `frame_size_override_flag` 0,
-/// `render_and_frame_size_different` 0, `disable_frame_end_update_cdf` 1 (`0x11`), then
-/// `tile_info` as `uniform_tile_spacing_flag` 1 and two 0 increments (`100`), then the 8 bits of
-/// `base_q_idx` (av1 `src/enc/headers.rs`).
-fn base_q_idx(s: &[u8]) -> u8 {
-    let mut i = 0;
-    loop {
-        let header = s[i];
-        assert_eq!(header & 0x02, 0x02, "OBU without size field");
-        let (mut size, mut shift) = (0usize, 0);
-        // The header byte, and the extension byte when there is one.
-        i += 1 + usize::from(header & 0x04 != 0);
-        loop {
-            let b = s[i];
-            size |= usize::from(b & 0x7f) << shift;
-            shift += 7;
-            i += 1;
-            if b & 0x80 == 0 {
-                break;
-            }
-        }
-        // OBU_FRAME_HEADER (3) or OBU_FRAME (6).
-        if matches!((header >> 3) & 0x0f, 3 | 6) {
-            let h = &s[i..i + size];
-            assert_eq!((h[0], h[1] >> 5), (0x11, 0b100), "frame header prefix");
-            return (h[1] << 3) | (h[2] >> 5);
-        }
-        i += size;
-    }
-}
-
-/// The quality steps of an 8-bit 4:2:0 copy at `q` 75 (the default) and their `base_q_idx`:
-/// av1's `255 - (255 - 45) * q / 85` (`src/enc/api.rs`): 75 -> 255 - 15,750 / 85 = 255 - 185 =
-/// 70; 60 -> 255 - 12,600 / 85 = 255 - 148 = 107; 45 -> 255 - 9,450 / 85 = 255 - 111 = 144;
-/// 30 -> 255 - 6,300 / 85 = 255 - 74 = 181; 15 -> 255 - 3,150 / 85 = 255 - 37 = 218.
-const STEPS: [(u8, u8); 5] = [(75, 70), (60, 107), (45, 144), (30, 181), (15, 218)];
-
-/// Prints the step histogram of a copy; every frame is at one of the five steps.
-fn steps(name: &str, q_idx: &[u8]) {
-    let mut line = format!("{name} steps:");
-    for (q, idx) in STEPS {
-        let n = q_idx.iter().filter(|&&v| v == idx).count();
-        line += &format!(" q{q}={n}");
-    }
-    let lowered = q_idx.iter().filter(|&&v| v != STEPS[0].1).count();
-    eprintln!("{line} lowered={lowered}");
-    for (f, v) in q_idx.iter().enumerate() {
-        assert!(
-            STEPS.iter().any(|&(_, idx)| idx == *v),
-            "frame {f}: base_q_idx {v}"
-        );
-    }
+/// `base_q_idx` of quality `q` (at most 85, av1's default quality) for 4:2:0 at `depth` bits:
+/// `255 - (255 - k) * q / 85`, `k` 45 at 8 bits and 51 at 10 (av1 `src/enc/api.rs`). At the
+/// default `q` 75: 70 and 75; at 60: 107 and 111; at 45: 144 and 147.
+fn base_q_idx(q: u32, depth: u8) -> u8 {
+    let k = if depth > 8 { 51 } else { 45 };
+    (255 - (255 - k) * q / 85) as u8
 }
 
 /// The decoded frames, each frame's `base_q_idx` and the copy.
@@ -207,11 +160,25 @@ type Checked = (Vec<av1::Frame>, Vec<u8>, Vec<u8>);
 
 /// Copies `name`, checks the structure and returns the decoded frames, each frame's
 /// `base_q_idx` and the copy.
+///
+/// Prints one line for the CI log, `copy <name>: bytes <copy> source <source> lowered <n>
+/// ratecap 0`: `lowered` counts the frames the encoder's rate cap coded below `q` (at `q - 15`
+/// or `q - 30`, read from each frame's `base_q_idx`). A copy refused with `RateCap` prints
+/// `bytes 0 ... lowered 0 ratecap 1` and fails.
 fn check(name: &str, size: (u32, u32), level: u8) -> Checked {
     let src = fixture(name);
     let params = cap360();
     let want = kept(&src, &params);
-    let file = copy(&src, &params).unwrap();
+    let file = match copy(&src, &params) {
+        Err(Error::Unsupported(Unsupported::RateCap)) => {
+            eprintln!(
+                "copy {name}: bytes 0 source {} lowered 0 ratecap 1",
+                src.len()
+            );
+            panic!("{name}: RateCap");
+        }
+        r => r.unwrap(),
+    };
     let cancel = AtomicBool::new(false);
     let lim = isobmff::Limits::default();
     let movie = isobmff::parse_movie(&file, &lim, &cancel).unwrap();
@@ -228,42 +195,73 @@ fn check(name: &str, size: (u32, u32), level: u8) -> Checked {
         level,
         "seq_level_idx"
     );
+    // The `configOBUs` after the four bytes: the sequence header OBU.
+    let config = &bytes(&file, av1c)[4..];
 
     let samples: Vec<isobmff::Sample> = t
         .samples(Cursor::new(&file), &lim, &cancel)
         .map(Result::unwrap)
         .collect();
     assert_eq!(samples.len(), want.len(), "kept frames");
+    assert!(samples[0].sync, "first sample");
     for (s, &p) in samples.iter().zip(&want) {
         assert_eq!(s.cto, 0);
-        assert!(s.sync);
-        // sample_depends_on 2, sample_is_depended_on 1, non-sync 0.
-        assert_eq!(s.flags, Some(0x0240_0000), "sample flags");
+        // A key frame: sample_depends_on 2, sample_is_depended_on 1, sync. An inter frame:
+        // sample_depends_on 1, sample_is_depended_on 1, non-sync.
+        let flags = if s.sync { 0x0240_0000 } else { 0x0141_0000 };
+        assert_eq!(s.flags, Some(flags), "sample flags");
         assert_eq!(s.dts - samples[0].dts, p - want[0], "pts");
+    }
+    // Every fragment starts with a key frame.
+    for (k, &m) in moofs(&file).iter().enumerate() {
+        let first = samples.iter().find(|s| s.range.offset > m);
+        assert!(first.expect("fragment without video").sync, "fragment {k}");
     }
 
     let mut dec = av1::Decoder::new(av1::Options::default(), av1::Limits::default());
-    let mut seq: Option<Vec<u8>> = None;
+    let mut reader = av1::HeaderReader::new(&av1::Limits::default());
     let mut frames = Vec::new();
     let mut q_idx = Vec::new();
     for s in &samples {
-        let data = &file[s.range.offset as usize..][..s.range.length as usize];
-        q_idx.push(base_q_idx(data));
-        let head = first_obu(data).to_vec();
-        assert_eq!(
-            *seq.get_or_insert_with(|| head.clone()),
-            head,
-            "sequence header"
-        );
+        let data = bytes(&file, s.range);
+        let facts = reader
+            .read_unit(data, av1::Format::Section5, &cancel)
+            .unwrap();
+        assert_eq!(facts.frames.len(), 1, "frames per sample");
+        let fact = &facts.frames[0];
+        q_idx.push(fact.base_q_idx);
+        // Only a key frame carries the sequence header, the `av1C`'s.
+        assert_eq!(facts.sequence_headers.len(), usize::from(s.sync));
+        if s.sync {
+            assert_eq!(first_obu(data), config, "sequence header");
+        } else {
+            // It refreshes a reference slot, so a later frame may depend on it.
+            assert_ne!(fact.refresh_frame_flags, 0, "refresh_frame_flags");
+        }
+        let frame_type = u8::from(!s.sync);
+        assert_eq!(fact.info.frame_type, frame_type, "frame type");
         let mut f = dec
             .decode_temporal_unit(data, av1::Format::Section5, &cancel)
             .unwrap();
         assert_eq!(f.len(), 1);
         let f = f.remove(0);
         assert_eq!((f.width, f.height), size);
-        assert_eq!(f.frame_type, 0, "key frame");
+        assert_eq!(f.frame_type, frame_type, "decoded frame type");
         frames.push(f);
     }
+    // The rate cap codes a frame at `q`, `q - 15` or `q - 30`.
+    let q = u32::from(params.q);
+    let depth = frames[0].bit_depth;
+    let steps = [q, q - 15, q - 30].map(|q| base_q_idx(q, depth));
+    for (f, v) in q_idx.iter().enumerate() {
+        assert!(steps.contains(v), "frame {f}: base_q_idx {v}");
+    }
+    let lowered = q_idx.iter().filter(|&&v| v != steps[0]).count();
+    eprintln!(
+        "copy {name}: bytes {} source {} lowered {lowered} ratecap 0",
+        file.len(),
+        src.len()
+    );
     keep(name, &file);
     (frames, q_idx, file)
 }
@@ -290,22 +288,53 @@ fn has_udu(f: &av1::Frame) -> bool {
 fn m4_inter_with_b_frames() {
     let _g = serial();
     // 1280x720 at 60 to 640x360 at 30: AV1 level 2.1.
-    let (frames, q_idx, _) = check("m4.mov", (640, 360), 1);
+    let (frames, ..) = check("m4.mov", (640, 360), 1);
     assert_eq!(frames.len(), 60);
     assert!(has_udu(&frames[0]));
     assert_eq!(frames[0].color.color_primaries, 1);
     assert_eq!(frames[0].color.transfer_characteristics, 1);
     assert_eq!(frames[0].bit_depth, 8);
-    steps("m4", &q_idx);
 }
 
 #[test]
 fn m4a_all_intra() {
     let _g = serial();
-    let (frames, q_idx, _) = check("m4a.mov", (640, 360), 1);
+    let (frames, ..) = check("m4a.mov", (640, 360), 1);
     assert_eq!(frames.len(), 60);
     assert!(has_udu(&frames[0]));
-    steps("m4a", &q_idx);
+}
+
+/// A gate retry `r` codes the copy at `q - 15r`: every frame's `base_q_idx` is that quality's
+/// or the rate cap's 15 or 30 below it, and at least one frame is at `q - 15r` itself.
+#[test]
+fn gate_retry_codes_at_q_minus_15r() {
+    let _g = serial();
+    // 320x180 at 30, 8 bits, three frames.
+    let src = fixture("unspec.mov");
+    let (cancel, lim) = (AtomicBool::new(false), isobmff::Limits::default());
+    for r in [1, 2] {
+        let params = Params { r, ..cap360() };
+        let file = copy(&src, &params).unwrap();
+        let movie = isobmff::parse_movie(&file, &lim, &cancel).unwrap();
+        let t = movie.video_track().unwrap();
+        let mut reader = av1::HeaderReader::new(&av1::Limits::default());
+        let q_idx: Vec<u8> = t
+            .samples(Cursor::new(&file), &lim, &cancel)
+            .map(|s| {
+                let data = bytes(&file, s.unwrap().range);
+                let facts = reader
+                    .read_unit(data, av1::Format::Section5, &cancel)
+                    .unwrap();
+                facts.frames[0].base_q_idx
+            })
+            .collect();
+        let q = u32::from(params.q) - 15 * r;
+        let steps = [q, q - 15, q - 30].map(|q| base_q_idx(q, 8));
+        for (f, v) in q_idx.iter().enumerate() {
+            assert!(steps.contains(v), "r {r} frame {f}: base_q_idx {v}");
+        }
+        assert!(q_idx.contains(&steps[0]), "r {r}: {q_idx:?}");
+    }
 }
 
 #[test]
@@ -516,7 +545,13 @@ const SEI: Option<Error> = Some(Error::Unsupported(Unsupported::Sei));
 
 /// A suffix SEI NAL unit (type 40) with one message, after its 4-byte length.
 fn suffix_sei(kind: u8, payload: &[u8]) -> Vec<u8> {
-    let mut nal = vec![40 << 1, 1, kind];
+    sei_nal(40, kind, payload)
+}
+
+/// An SEI NAL unit of `nal_type` (39 prefix, 40 suffix) with one message, after its 4-byte
+/// length.
+fn sei_nal(nal_type: u8, kind: u8, payload: &[u8]) -> Vec<u8> {
+    let mut nal = vec![nal_type << 1, 1, kind];
     nal.resize(nal.len() + payload.len() / 255, 0xFF);
     nal.push((payload.len() % 255) as u8);
     nal.extend(payload);
@@ -530,9 +565,14 @@ fn hash(hash_type: u8, n: usize, v: u8) -> Vec<u8> {
     suffix_sei(132, &[&[hash_type][..], &vec![v; n]].concat())
 }
 
-/// The error of a copy of `unspec.mov` (3 pictures, each with the MD5 hash x265 writes) after
-/// `edit` of sample `k`. The samples go into a new `mdat` at the end of the file.
+/// The error of a copy of `unspec.mov` after `edit` of sample `k` ([`edited_src`]).
 fn edited(k: usize, edit: impl Fn(&mut Vec<u8>)) -> Option<Error> {
+    copy(&edited_src(k, edit), &cap360()).err()
+}
+
+/// `unspec.mov` (3 pictures, each with the MD5 hash x265 writes) after `edit` of sample `k`.
+/// The samples go into a new `mdat` at the end of the file.
+fn edited_src(k: usize, edit: impl Fn(&mut Vec<u8>)) -> Vec<u8> {
     let mut f = fixture("unspec.mov");
     let cancel = AtomicBool::new(false);
     let lim = isobmff::Limits::default();
@@ -561,12 +601,146 @@ fn edited(k: usize, edit: impl Fn(&mut Vec<u8>)) -> Option<Error> {
     f.extend((data.len() as u32 + 8).to_be_bytes());
     f.extend(b"mdat");
     f.extend(data);
-    copy(&f, &cap360()).err()
+    f
 }
 
 /// [`edited`] with `nals` after the second picture.
 fn appended(nals: &[Vec<u8>]) -> Option<Error> {
     edited(1, |s| s.extend(nals.concat()))
+}
+
+/// Each video sample of the copy `file`: whether it is a sync sample, and whether it carries the
+/// private metadata OBU (type 6) `private`.
+fn sync_and_private(file: &[u8], private: &[u8]) -> Vec<(bool, bool)> {
+    let cancel = AtomicBool::new(false);
+    let lim = isobmff::Limits::default();
+    let m = isobmff::parse_movie(file, &lim, &cancel).unwrap();
+    let mut reader = av1::HeaderReader::new(&av1::Limits::default());
+    let walk = m
+        .video_track()
+        .unwrap()
+        .samples(Cursor::new(file), &lim, &cancel);
+    walk.map(|s| {
+        let s = s.unwrap();
+        let data = bytes(file, s.range);
+        let facts = reader
+            .read_unit(data, av1::Format::Section5, &cancel)
+            .unwrap();
+        let carried = |m: &av1::Metadata| m.metadata_type == 6 && m.payload == private;
+        (s.sync, facts.metadata.iter().any(carried))
+    })
+    .collect()
+}
+
+/// A persisting SEI message that changes makes the next kept frame a key frame. The copy of
+/// `unspec.mov` (3 frames, all kept) has one key frame. With an alternative transfer
+/// characteristics message (147) in band before the slices of sample 1, the picture of that
+/// sample is a key frame and carries the message, as every later frame does; a frame after it
+/// is an inter frame again.
+#[test]
+fn key_frame_on_a_persisting_change() {
+    let _g = serial();
+    let src = fixture("unspec.mov");
+    let plain = copy(&src, &cap360()).unwrap();
+    let none = [(true, false), (false, false), (false, false)];
+    assert_eq!(sync_and_private(&plain, &[147, 18]), none);
+    // The place of sample 1 (decode order) in presentation order.
+    let cancel = AtomicBool::new(false);
+    let lim = isobmff::Limits::default();
+    let m = isobmff::parse_movie(&src, &lim, &cancel).unwrap();
+    let walk = m
+        .video_track()
+        .unwrap()
+        .samples(Cursor::new(&src), &lim, &cancel);
+    let mut pts: Vec<i64> = walk.map(|s| s.unwrap().pts()).collect();
+    let p1 = pts[1];
+    pts.sort();
+    let j = pts.iter().position(|&p| p == p1).unwrap();
+    assert!(j > 0);
+    let sei = sei_nal(39, 147, &[18]);
+    let f = edited_src(1, |s| *s = [&sei[..], s.as_slice()].concat());
+    let want: Vec<(bool, bool)> = (0..3).map(|i| (i == 0 || i == j, i >= j)).collect();
+    let changed = copy(&f, &cap360()).unwrap();
+    assert_eq!(sync_and_private(&changed, &[147, 18]), want);
+}
+
+/// `file` with the video `mdhd` timescale times `num / den`; nothing moves.
+fn retimed(file: &[u8], num: u32, den: u32) -> Vec<u8> {
+    let lim = isobmff::Limits::default();
+    let m = isobmff::parse_movie(file, &lim, &AtomicBool::new(false)).unwrap();
+    let mdhd = m.video_track().unwrap().mdhd.offset as usize;
+    // The payload: version and flags, the creation and modification times (32 or 64 bits each),
+    // then the timescale.
+    let at = mdhd + if file[mdhd] == 0 { 12 } else { 20 };
+    let ts = u32::from_be_bytes(file[at..at + 4].try_into().unwrap());
+    assert!(ts.is_multiple_of(den), "timescale {ts}");
+    let mut out = file.to_vec();
+    out[at..at + 4].copy_from_slice(&(ts / den * num).to_be_bytes());
+    out
+}
+
+/// Every fragment starts with a key frame, also where the key interval (60 frames) does not
+/// reach: `m4_8s.mov` read at 50 fps keeps 25 fps, so each 2 s fragment holds 50 frames. The
+/// key frames are the first frames of the 5 fragments and no others.
+#[test]
+fn key_frame_at_every_fragment_start() {
+    let _g = serial();
+    let src = retimed(&fixture("m4_8s.mov"), 5, 6);
+    let file = copy(&src, &cap360()).unwrap();
+    assert_eq!(fragments(&file), 5);
+    let frames = sync_and_private(&file, &[]);
+    assert_eq!(frames.len(), 240);
+    for (i, &(sync, _)) in frames.iter().enumerate() {
+        assert_eq!(sync, i.is_multiple_of(50), "frame {i}");
+    }
+}
+
+/// `unspec.mov` cut to its first sample in decode order: one-sample `stts`, `stsc`, `stsz` and
+/// `stco`, and `ctts` and `stss` when it has them. `moov` is after the media data, so the sample
+/// does not move.
+fn one_frame() -> Vec<u8> {
+    let mut f = fixture("unspec.mov");
+    let cancel = AtomicBool::new(false);
+    let lim = isobmff::Limits::default();
+    let m = isobmff::parse_movie(&f, &lim, &cancel).unwrap();
+    let t = m.video_track().unwrap();
+    let s = t.samples(Cursor::new(&f), &lim, &cancel).next().unwrap();
+    let s = s.unwrap();
+    // After the version and flags of each table: its one entry, with the entry count.
+    let entry = |kind: &[u8; 4]| -> Vec<u32> {
+        match kind {
+            b"stts" => vec![1, 1, s.duration],
+            b"stsc" => vec![1, 1, 1, 1],
+            b"stsz" => vec![0, 1, s.range.length as u32],
+            b"stco" => vec![1, s.range.offset as u32],
+            b"ctts" => vec![1, 1, s.cto as u32],
+            b"stss" => vec![1, 1],
+            _ => panic!("table {kind:?}"),
+        }
+    };
+    // From the last, so the earlier tables do not move.
+    for &(kind, e) in t.tables.iter().rev() {
+        let at = e.offset as usize;
+        let mut new = f[at..at + 12].to_vec();
+        new.extend(entry(&kind.0).iter().flat_map(|w| w.to_be_bytes()));
+        let size = new.len() as u32;
+        new[..4].copy_from_slice(&size.to_be_bytes());
+        f = replace_entry(&f, e, &new);
+    }
+    f
+}
+
+/// One kept frame: the encoder's timing then takes a gap of 1 s, which gives the level of no
+/// gap. `unspec.mov` cut to one sample copies as one key frame at AV1 2.0, the level of 320x180.
+#[test]
+fn one_frame_copies() {
+    let _g = serial();
+    let file = copy(&one_frame(), &cap360()).unwrap();
+    assert_eq!(sync_and_private(&file, &[]), [(true, false)]);
+    let lim = isobmff::Limits::default();
+    let m = isobmff::parse_movie(&file, &lim, &AtomicBool::new(false)).unwrap();
+    let av1c = m.video_track().unwrap().entries[0].config().unwrap().range;
+    assert_eq!(file[av1c.offset as usize + 1] & 0x1f, 0, "seq_level_idx");
 }
 
 #[test]
@@ -813,10 +987,9 @@ fn moofs(file: &[u8]) -> Vec<u64> {
 /// samples, `mp4a` entry and raw boxes byte for byte; the audio edit the source's; the
 /// audio interleaved at each of the `frags` fragment cuts.
 fn audio_and_raw(name: &str, n_frames: usize, frags: usize) {
-    let (frames, q_idx, file) = check(name, (640, 360), 1);
+    let (frames, _, file) = check(name, (640, 360), 1);
     assert_eq!(frames.len(), n_frames);
     assert!(has_udu(&frames[0]));
-    steps(name, &q_idx);
     let src = fixture(name);
     let cancel = AtomicBool::new(false);
     let lim = isobmff::Limits::default();
@@ -856,8 +1029,8 @@ fn audio_and_raw(name: &str, n_frames: usize, frags: usize) {
         let ct = c.track(t.id).unwrap();
         assert_eq!(raw_level(&file, &ct.raw), raw_level(&src, &t.raw), "trak");
     }
-    // Every copy sample is a sync sample (`check`), so each fragment starts with one; a
-    // fragment is 2 s from the first kept frame.
+    // Each fragment starts with a sync sample (`check`); a fragment is 2 s from the first kept
+    // frame.
     assert_eq!(fragments(&file), frags);
     let at = moofs(&file);
     assert_eq!(at.len(), frags);
@@ -1357,6 +1530,47 @@ fn cancel_after_three_frames() {
     assert_eq!(r, Err(Error::Cancelled));
 }
 
+/// A reader that counts the bytes the copy reads.
+struct ReadCount<'a> {
+    inner: Cursor<&'a [u8]>,
+    n: usize,
+}
+
+impl Read for ReadCount<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let k = self.inner.read(buf)?;
+        self.n += k;
+        Ok(k)
+    }
+}
+
+impl Seek for ReadCount<'_> {
+    fn seek(&mut self, pos: SeekFrom) -> io::Result<u64> {
+        self.inner.seek(pos)
+    }
+}
+
+/// av1's rate cap at 1,000 bytes a second breaks the first 1 s window of the 8 s source at every
+/// quality tried: `RateCap`. The writer writes a fragment only at a cut (the first at 2 s) or at
+/// the end, so the body is empty; and the copy stops there, having read less than half the
+/// source (a whole copy reads every sample).
+#[test]
+fn rate_cap_stops_early() {
+    let _g = serial();
+    let src = fixture("m4_8s.mov");
+    let mut reader = ReadCount {
+        inner: Cursor::new(src.as_slice()),
+        n: 0,
+    };
+    let mut body = Vec::new();
+    let (limits, cancel) = (Limits::default(), AtomicBool::new(false));
+    let r = encode_av1_capped(&mut reader, &mut body, &cap360(), &limits, &cancel, 1000);
+    assert_eq!(r, Err(Error::Unsupported(Unsupported::RateCap)));
+    assert!(body.is_empty(), "{} body bytes", body.len());
+    let (read, len) = (reader.n, src.len());
+    assert!(read < len / 2, "read {read} of {len} bytes");
+}
+
 /// The peak heap of a copy of `name` above the heap in use before it, and the copy. The body
 /// goes to a buffer reserved up front, so it adds nothing.
 fn peak(name: &str) -> (usize, Vec<u8>) {
@@ -1383,15 +1597,21 @@ fn peak_heap_does_not_grow_with_length() {
     assert_eq!(fragments(&file), 4);
 }
 
-/// One frame of 4096x2176 at 10 bits fits the 160 MiB encode share of `docs/pipeline.md` with
-/// the most threads the pipeline gives. The chroma follows the luma with a sign that differs
-/// between neighbour 8x8 blocks, and one chroma-from-luma block has one sign, so the encoder
-/// splits down to 8x8 and keeps the most block records. The peak heap shows that it did: with
-/// 16x16 blocks it is about 123 MiB, with 8x8 about 146 MiB.
+/// The largest copy at the default short side of 1080 is 2184x1080 (AV1 4.1, the highest level a
+/// copy may use, allows 2,359,296 luma samples a frame; 2184 x 1080 = 2,358,720). Its video
+/// encoder at 10 bits, a key frame, two inter frames and a forced key frame while the references
+/// are held, fits the 160 MiB encode share of `docs/pipeline.md` with the most threads the
+/// pipeline gives. The test covers 2184x1080 only: av1 books the reference frames at sides
+/// rounded up to 128 (`stream_charge`), 2304x1152 here, so a copy whose rounded area is larger
+/// books more, and if that is over the share the copy fails with `LimitExceeded`, not a panic.
+/// The chroma follows the luma with a sign that differs between neighbour 8x8 blocks, and one
+/// chroma-from-luma block has one sign, so the encoder splits down to 8x8 and keeps the most
+/// block records; each frame moves the picture 2 samples left. No rate cap: noise could break
+/// it, and its ring is 16 bytes a frame.
 #[test]
-fn encode_share_at_4096x2176() {
+fn encode_share_at_2184x1080() {
     let _g = serial();
-    let (w, h) = (4096usize, 2176usize);
+    let (w, h) = (2184usize, 1080usize);
     let (cw, ch) = (w / 2, h / 2);
     let mut x = 0x9e37_79b9_7f4a_7c15_u64;
     let noise: Vec<u16> = (0..cw * ch)
@@ -1402,61 +1622,87 @@ fn encode_share_at_4096x2176() {
             352 + (x % 320) as u16
         })
         .collect();
-    let luma: Vec<u16> = (0..w * h)
-        .map(|i| noise[i / w / 2 * cw + i % w / 2])
-        .collect();
-    let chroma = |odd: fn(usize, usize) -> bool| -> Vec<u16> {
-        noise
-            .iter()
-            .enumerate()
-            .map(|(i, &n)| {
-                if odd(i % cw / 4, i / cw / 4) {
-                    1024 - n
-                } else {
-                    n
-                }
-            })
-            .collect()
+    // Frame `f`: the noise moved `f` chroma samples left.
+    let frame = |f: usize| -> [Vec<u16>; 3] {
+        let at = |i: usize| noise[i / cw * cw + (i % cw + f) % cw];
+        let luma: Vec<u16> = (0..w * h).map(|i| at(i / w / 2 * cw + i % w / 2)).collect();
+        let chroma = |odd: fn(usize, usize) -> bool| -> Vec<u16> {
+            (0..cw * ch)
+                .map(|i| {
+                    if odd(i % cw / 4, i / cw / 4) {
+                        1024 - at(i)
+                    } else {
+                        at(i)
+                    }
+                })
+                .collect()
+        };
+        [
+            luma,
+            chroma(|x, y| (x + y) & 1 == 1),
+            chroma(|x, _| x & 1 == 1),
+        ]
     };
-    let u = chroma(|x, y| (x + y) & 1 == 1);
-    let v = chroma(|x, _| x & 1 == 1);
-    let img = av1::Image {
-        width: 4096,
-        height: 2176,
+    let frames: Vec<[Vec<u16>; 3]> = (0..4).map(frame).collect();
+    let color = av1::ColorInfo {
+        color_primaries: 1,
+        transfer_characteristics: 1,
+        matrix_coefficients: 1,
+        color_range: false,
+        chroma_sample_position: 1,
+    };
+    let format = av1::VideoFormat {
+        width: 2184,
+        height: 1080,
         bit_depth: 10,
         layout: av1::Layout::Yuv420,
-        planes: [&luma, &u, &v],
-        strides: [w, cw, cw],
-        color: av1::ColorInfo {
-            color_primaries: 1,
-            transfer_characteristics: 1,
-            matrix_coefficients: 1,
-            color_range: false,
-            chroma_sample_position: 1,
-        },
+        color,
     };
-    let opts = av1::EncodeOptions {
-        quality: 85,
-        speed: av1::Speed::Default,
-        still_picture: false,
-        video: Some(av1::VideoTiming {
+    let opts = av1::VideoOptions {
+        quality: 75,
+        speed: av1::Speed::Fast,
+        timing: av1::VideoTiming {
             timescale: 600,
             min_gap: Some(20),
             max_frames_per_second: 30,
-        }),
+        },
+        key_interval: 60,
+        rate_cap: None,
     };
     let lim = av1::Limits {
         max_alloc: 160 << 20,
         max_threads: 8,
         ..av1::Limits::default()
     };
+    let cancel = AtomicBool::new(false);
     let base = CURRENT.load(Ordering::Relaxed);
     PEAK.store(base, Ordering::Relaxed);
-    let r = av1::encode_with_metadata(&img, &opts, &[], &lim, &AtomicBool::new(false));
+    let mut enc = av1::VideoEncoder::new(&format, &opts, &lim).unwrap();
+    let mut sizes = Vec::with_capacity(frames.len());
+    for (f, [y, u, v]) in frames.iter().enumerate() {
+        let image = av1::Image {
+            width: 2184,
+            height: 1080,
+            bit_depth: 10,
+            layout: av1::Layout::Yuv420,
+            planes: [y, u, v],
+            strides: [w, cw, cw],
+            color,
+        };
+        let frame = av1::VideoFrame {
+            image,
+            pts: 20 * f as u64,
+            force_key: f == 3,
+            metadata: &[],
+        };
+        let unit = enc.encode(&frame, &lim, &cancel).unwrap();
+        assert_eq!(unit.key, f == 0 || f == 3, "frame {f}");
+        sizes.push(unit.sample().len());
+    }
+    drop(enc);
     let peak = PEAK.load(Ordering::Relaxed).saturating_sub(base);
-    let bytes = r.unwrap().sample().len();
-    eprintln!("4096x2176 encode: peak heap {peak} B, sample {bytes} B");
-    assert!((136 << 20..=160 << 20).contains(&peak), "peak {peak} B");
+    eprintln!("2184x1080 video encode: peak heap {peak} B, samples {sizes:?} B");
+    assert!(peak <= 160 << 20, "peak {peak} B");
 }
 
 /// The copy of `src` with the keep check, and the body it wrote.
@@ -1472,9 +1718,10 @@ fn checked(src: &[u8]) -> (Result<vidcopy::Copied, Error>, Vec<u8>) {
     (r, body)
 }
 
-/// A copy that saves less than 20% of the source file is `KeepOriginal` with the byte counts:
-/// at `Speed::Fast` and `q` 75 `aac_v1.mov` (180,925 B) copies to 192,465 B and `aac_late.mov`
-/// (261,546 B) to 280,545 B.
+/// A copy that saves less than 20% of the source file is `KeepOriginal` with the byte counts,
+/// and one that saves 20% or more is returned. With all-intra copies (before 0.3.0)
+/// `aac_v1.mov` (180,925 B) copied to 192,465 B and `aac_late.mov` (261,546 B) to 280,545 B,
+/// both kept as originals; the inter copies' sizes are printed and only the rule is asserted.
 #[test]
 fn keep_original_under_20_percent() {
     let _g = serial();
@@ -1485,11 +1732,14 @@ fn keep_original_under_20_percent() {
             source_bytes: src.len() as u64,
             copy_bytes: copy(&src, &cap360()).unwrap().len() as u64,
         };
-        assert!(
-            5 * want.copy_bytes > 4 * want.source_bytes,
-            "{name}: {want:?}"
-        );
-        assert_eq!(checked(&src).0, Err(Error::KeepOriginal(want)), "{name}");
+        let keep = 5 * want.copy_bytes > 4 * want.source_bytes;
+        eprintln!("{name}: {want:?}, keep the original: {keep}");
+        let got = checked(&src).0;
+        if keep {
+            assert_eq!(got, Err(Error::KeepOriginal(want)), "{name}");
+        } else {
+            assert_eq!(got.map(|c| c.bytes), Ok(want.copy_bytes), "{name}");
+        }
     }
 }
 

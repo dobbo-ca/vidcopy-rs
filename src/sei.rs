@@ -6,8 +6,8 @@
 //!   private type 6 as `[payloadType] ++ payload`.
 //! - 0, 1, 3, 6, 129, 130 and 132 are dropped; any other type is `Unsupported(Sei)`, and a T.35
 //!   message (4) with the Dolby Vision prefix is `Unsupported(DolbyVision)`.
-//! - 137, 144, 147 and 148 persist: every kept frame is a key frame, so it carries the latest
-//!   message of each, dropped pictures included.
+//! - 137, 144, 147 and 148 persist: every kept frame carries the latest message of each, dropped
+//!   pictures included, and the first kept frame after a change is coded as a key frame.
 
 use std::collections::HashSet;
 
@@ -44,13 +44,14 @@ impl State {
     /// picture: MDCV, CLL, then the private messages, the persisting ones in effect (147, 148)
     /// first, then the others of this picture in bitstream order. An exact repeat of a 5 or 136
     /// message on one picture is carried once; on a later picture it is that picture's own
-    /// (docs/pipeline.md, the shared rule "Exact repeat on one picture").
+    /// (docs/pipeline.md, the shared rule "Exact repeat on one picture"). With them, whether the
+    /// persisting messages in effect changed (a new value, not an exact repeat).
     ///
     /// Errors: a type outside the table is `Unsupported(Sei)`, a Dolby Vision T.35 message
     /// `Unsupported(DolbyVision)`, an MDCV value AV1 cannot hold (a chromaticity of 50000 or
     /// more, a minimum luminance of 262,144 cd/m2 or more) `Unsupported(Sei)`, and an MDCV not
     /// of 24 bytes or a CLL not of 4 bytes `Malformed`. On an error the state is unchanged.
-    pub fn update(&mut self, sei: &[SeiMessage]) -> Result<Vec<Metadata>, Error> {
+    pub fn update(&mut self, sei: &[SeiMessage]) -> Result<(Vec<Metadata>, bool), Error> {
         let mut next = self.clone();
         let mut own = Vec::new();
         let mut seen = HashSet::new();
@@ -87,6 +88,7 @@ impl State {
                 _ => return Err(SEI),
             }
         }
+        let changed = next != *self;
         *self = next;
         let persisting = [
             &self.mdcv,
@@ -94,12 +96,13 @@ impl State {
             &self.alternative_transfer,
             &self.ambient_viewing,
         ];
-        Ok(persisting
+        let md: Vec<Metadata> = persisting
             .into_iter()
             .flatten()
             .cloned()
             .chain(own)
-            .collect())
+            .collect();
+        Ok((md, changed))
     }
 }
 
@@ -276,17 +279,24 @@ mod tests {
             .iter()
             .map(|&t| sei(t, &[1, 2]))
             .collect();
-        assert_eq!(s.update(&dropped), Ok(vec![]));
+        assert_eq!(s.update(&dropped), Ok((vec![], false)));
         // UDU, time code, alternative transfer and ambient viewing become private type 6.
-        let got = s.update(&[sei(5, &[9; 17]), sei(136, &[7])]).unwrap();
+        let (got, changed) = s.update(&[sei(5, &[9; 17]), sei(136, &[7])]).unwrap();
         let mut udu = vec![5];
         udu.extend_from_slice(&[9; 17]);
         assert_eq!(got, vec![md(6, &udu), md(6, &[136, 7])]);
-        let got = s.update(&[sei(148, &[1, 2, 3]), sei(147, &[18])]).unwrap();
+        // 5 and 136 do not persist.
+        assert!(!changed);
+        let (got, changed) = s.update(&[sei(148, &[1, 2, 3]), sei(147, &[18])]).unwrap();
         assert_eq!(got, vec![md(6, &[147, 18]), md(6, &[148, 1, 2, 3])]);
+        assert!(changed);
         // CLL byte for byte.
-        let got = s.update(&[sei(144, &[0x03, 0xe8, 0x01, 0x90])]).unwrap();
+        let (got, changed) = s.update(&[sei(144, &[0x03, 0xe8, 0x01, 0x90])]).unwrap();
         assert_eq!(got[0], md(1, &[0x03, 0xe8, 0x01, 0x90]));
+        assert!(changed);
+        // The same CLL again changes nothing.
+        let (_, changed) = s.update(&[sei(144, &[0x03, 0xe8, 0x01, 0x90])]).unwrap();
+        assert!(!changed);
         // Anything else is Sei: T.35 (HDR10+), frame packing, an MVC/SVC type, a big type.
         for t in [4, 45, 37, 180, 256] {
             assert_eq!(s.update(&[sei(t, &[0xb5, 0, 0x3c])]), Err(SEI), "{t}");
@@ -310,7 +320,7 @@ mod tests {
         let mut s = State::default();
         // Picture 0 (kept): private messages in the source come first, then the HDR ones; the
         // output order is MDCV, CLL, persisting private, then this picture's own.
-        let got = s
+        let (got, changed) = s
             .update(&[
                 sei(5, &[1]),
                 sei(147, &[18]),
@@ -319,6 +329,7 @@ mod tests {
                 sei(136, &[2]),
             ])
             .unwrap();
+        assert!(changed);
         assert_eq!(
             got,
             vec![
@@ -329,11 +340,14 @@ mod tests {
                 md(6, &[136, 2]),
             ]
         );
-        // Picture 1 (dropped): a new CLL and a UDU. The caller discards the result.
-        s.update(&[sei(144, &[0, 1, 0, 2]), sei(5, &[3])]).unwrap();
+        // Picture 1 (dropped): a new CLL and a UDU. The caller discards the metadata and keeps
+        // the change for the next kept frame.
+        let (_, changed) = s.update(&[sei(144, &[0, 1, 0, 2]), sei(5, &[3])]).unwrap();
+        assert!(changed);
         // Picture 2 (kept), no SEI: the persisting state, with picture 1's CLL; its UDU is gone.
-        let got = s.update(&[]).unwrap();
+        let (got, changed) = s.update(&[]).unwrap();
         assert_eq!(got, vec![mdcv_av1, md(1, &[0, 1, 0, 2]), md(6, &[147, 18])]);
+        assert!(!changed);
         // An error leaves the state as it was.
         let before = s.clone();
         assert_eq!(s.update(&[sei(144, &[9, 9, 9, 9]), sei(45, &[])]), Err(SEI));
@@ -345,7 +359,7 @@ mod tests {
     #[test]
     fn exact_repeat_carried_once() {
         let mut s = State::default();
-        let got = s
+        let (got, _) = s
             .update(&[
                 sei(5, &[7, 7]),
                 sei(137, &bt2020_1000()),
@@ -363,7 +377,8 @@ mod tests {
         ];
         assert_eq!(got, want);
         // The same bytes on a later picture are that picture's own message.
-        let got = s.update(&[sei(5, &[7, 7])]).unwrap();
+        let (got, changed) = s.update(&[sei(5, &[7, 7])]).unwrap();
         assert_eq!(got, vec![md(2, &bt2020_1000_av1()), md(6, &[5, 7, 7])]);
+        assert!(!changed);
     }
 }
