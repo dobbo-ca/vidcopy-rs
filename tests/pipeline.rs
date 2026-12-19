@@ -722,7 +722,8 @@ fn one_frame() -> Vec<u8> {
         let at = e.offset as usize;
         let mut new = f[at..at + 12].to_vec();
         new.extend(entry(&kind.0).iter().flat_map(|w| w.to_be_bytes()));
-        new[..4].copy_from_slice(&(new.len() as u32).to_be_bytes());
+        let size = new.len() as u32;
+        new[..4].copy_from_slice(&size.to_be_bytes());
         f = replace_entry(&f, e, &new);
     }
     f
@@ -1582,9 +1583,7 @@ fn encode_share_at_2184x1080() {
     // Frame `f`: the noise moved `f` chroma samples left.
     let frame = |f: usize| -> [Vec<u16>; 3] {
         let at = |i: usize| noise[i / cw * cw + (i % cw + f) % cw];
-        let luma: Vec<u16> = (0..w * h)
-            .map(|i| at(i / w / 2 * cw + i % w / 2))
-            .collect();
+        let luma: Vec<u16> = (0..w * h).map(|i| at(i / w / 2 * cw + i % w / 2)).collect();
         let chroma = |odd: fn(usize, usize) -> bool| -> Vec<u16> {
             (0..cw * ch)
                 .map(|i| {
