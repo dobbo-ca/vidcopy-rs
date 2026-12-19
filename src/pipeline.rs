@@ -363,7 +363,7 @@ pub fn encode_av1<R: Read + Seek, W: Write>(
         cap: bytecap,
         opts: av1::EncodeOptions {
             quality: params.q,
-            // `Fast` from 2026-12-19 (`Default` before), with `Params::q` 75.
+            // `Fast` from 2026-12-19 (`Default` before).
             speed: av1::Speed::Fast,
             still_picture: false,
             video: Some(timing),
