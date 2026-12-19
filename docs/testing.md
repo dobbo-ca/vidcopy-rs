@@ -60,10 +60,17 @@ The `pipeline` stage builds with the `fixtures` feature (the `[[test]]` needs it
 tests run one at a time (a counting global allocator measures the peak heap). The checks stay
 structural (vidgate-rs is the real gate): the copy parses back with isobmff, fragmented, with as
 many tracks as the source and one `av01` track; its sample count is the kept count of
-`rate::plan` over the source; `dts[i] - dts[0]` equals the kept `pts[i] - pts[0]`, `cto` 0,
-every sample sync with the flags `0x0240_0000` (`sample_is_depended_on` 1); `seq_level_idx` 1;
-every sample starts with the same sequence header and decodes with av1 to one 640x360 key frame; the user data unregistered SEI is present as private
-metadata (type 6); the HDR copy has the MDCV and CLL bytes on every frame. The colour fixtures (`unspec.mov`, `bt601_625.mov`, `bt601_525.mov`, `pq.mov`) copy at 320x180, level 2.0, with the source codes in the AV1 frames and the `nclx` `colr` and no MDCV or CLL; `pq_sei.mov` and `pq_boxes.mov` carry the HDR10 MDCV and CLL bytes on every frame, and `pq_boxes.mov` keeps its `mdcv` and `clli`. For `m4_full.mp4` and
+`rate::plan` over the source; `dts[i] - dts[0]` equals the kept `pts[i] - pts[0]`, `cto` 0;
+the first sample of the copy and of every fragment is sync; a sync sample has the flags
+`0x0240_0000`, any other `0x0141_0000` (`sample_is_depended_on` 1 for both); `seq_level_idx` 1;
+every sample decodes with av1 to one 640x360 frame, a key frame exactly when the sample is sync;
+a sync sample starts with the sequence header of the `av1C`, and no other sample has one; an
+inter frame refreshes at least one reference slot; the user data unregistered SEI is present as
+private metadata (type 6); the HDR copy has the MDCV and CLL bytes on every frame. The colour
+fixtures (`unspec.mov`, `bt601_625.mov`, `bt601_525.mov`, `pq.mov`) copy at 320x180, level 2.0,
+with the source codes in the AV1 frames and the `nclx` `colr` and no MDCV or CLL; `pq_sei.mov`
+and `pq_boxes.mov` carry the HDR10 MDCV and CLL bytes on every frame, and `pq_boxes.mov` keeps
+its `mdcv` and `clli`. For `m4_full.mp4` and
 `m4a_full.mp4`: the audio samples (bytes and durations) and the `mp4a` entry equal the source's;
 the audio edit list equals the source's one edit, its length included;
 the `udta`, `uuid` and `meta` boxes of every level equal the source's (ffmpeg's `moov` `udta`
@@ -88,23 +95,34 @@ end of sequence, a CRC of 5 or 2 bytes, `hash_type` 3, and a CRC one byte past t
 messages. Hashes of all three types with a repeat, and a hash in the `hvcC`, copy.
 Cancel set when the copy seeks to the third video sample of `m4_full.mp4` is `Cancelled`. The peak heap of the `m4.mov` and `m4_8s.mov`
 copies (body to a buffer reserved up front) is within 10%, and the 8 s copy has 4 fragments.
-One 4096x2176 10-bit frame of noise, whose chroma makes the encoder split down to 8x8 blocks,
-encodes at av1 `Speed::Default` (above the copy's `Fast`) with 8 threads inside the 160 MiB encode share; its peak heap is at
-least 136 MiB (16x16 blocks give about 123 MiB), so the test has the block records
-that make the peak.
+Four 2184x1080 10-bit frames of noise (about the largest default copy), each shifted one chroma
+sample from the last, encode through av1's `VideoEncoder` (`Speed::Fast`, `q` 75, 8 threads,
+key interval 60, without the copy's rate cap): a key frame, two inter frames and a key frame
+forced while the references are held, inside the 160 MiB encode share; the test prints
+`2184x1080 video encode: peak heap <B> B, samples [<B>, ...] B`. A copy of `unspec.mov` at gate
+retry 1 and 2 has every frame's `base_q_idx` at `q - 15r`, 15 or 30 below it, and at least one
+at `q - 15r`.
+More fixture checks follow. A 147 prefix SEI added to the second sample of `unspec.mov` makes
+that picture a key frame, and every frame from it on carries the private metadata.
+`m4_8s.mov` retimed to 50 fps (kept at 25) has 240 frames in 5 fragments, a key frame exactly
+every 50 frames. `unspec.mov` cut to its first sample copies to one key frame at level 2.0.
 The keep-original rule (pipeline.md, Keep the original): the structure tests read their copies
 through `encode_av1_unchecked` (a `fixtures`-feature function, hidden from the docs, that skips the
-check), because a small source's all-intra copy can save less than 20%; the `copy()` helper
-also checks that the reported `bytes` equal the head plus the body written. `aac_v1.mov`
-(180,925 B) and `aac_late.mov` (261,546 B) copy to 192,465 B and 280,545 B at `Speed::Fast` and `q` 75, so `encode_av1` gives
-`KeepOriginal` with those counts, and the QuickTime entry, sample and edit checks and the
-macOS job's copies of them come from the unchecked call. `m4a.mov` through `encode_av1` copies, with
-`bytes` equal to the stored length and at most 80% of the source.
+check), because a small source's copy can save less than 20%; the `copy()` helper
+also checks that the reported `bytes` equal the head plus the body written. For `aac_v1.mov`
+and `aac_late.mov` the test prints the unchecked copy's and the source's sizes and
+`keep the original: <bool>`; `encode_av1` must give `KeepOriginal` with those counts when the
+copy is more than 80% of the source, and the same copy otherwise. The QuickTime entry, sample
+and edit checks and the macOS job's copies come from the unchecked call. `m4a.mov` through
+`encode_av1` copies, with `bytes` equal to the stored length and at most 80% of the source.
 The negative fixtures give their codes, and a `max_alloc` below 768 MiB is `LimitExceeded`
-with nothing written. For `m4.mov` and `m4a.mov` (and the `_full` pair)
-every frame's `base_q_idx` (read from the frame header, which av1 does not expose) must be one
-of the five ladder steps at `q` 75, the default (av1's map `255 - 210 * q / 85`: 70, 107, 144, 181, 218), and
-the test prints `m4a steps: q75=N q60=N q45=N q30=N q15=N lowered=N` (and the same for `m4`).
+with nothing written. For every copy the structure checks read, every frame's `base_q_idx`
+(read from the frame header) must be that of `q`, `q - 15` or `q - 30` at `q` 75, the default
+(av1's map `255 - (255 - k) * q / 85`, `k` 45 at 8 bits and 51 at 10: 70, 107, 144 and 75,
+111, 147), and the test prints one line per copy:
+`copy <fixture>: bytes <copy bytes> source <source bytes> lowered <frames below q> ratecap 0`.
+A copy refused with `Unsupported(RateCap)` prints the same line with `bytes 0`, `lowered 0`
+and `ratecap 1`, then fails.
 
 ## macOS
 
@@ -156,23 +174,16 @@ information only: no score fails the job, only a measurement that cannot run.
 | `size_vectors`, `size_errors`, `size_never_grows` | `src/scale.rs` | the size vectors, bad caps and sizes, and every size up to 80x80 at three caps: even and never larger |
 | `siting_table` | `src/scale.rs` | every H.273 value, unspecified and out of range |
 | `m4_ratio_vector` | `src/cap.rs` | the M4 frame-0 vector of [cap.md](cap.md): `B` 261,360 passes, 261,361 is `RateCap` |
-| `window_375000` | `src/cap.rs` | 3 Mbps: a window of exactly 375,000 bytes passes, 375,001 fails; a sample at exactly `p(f) - ts` is outside, one tick later inside |
+| `window_375000` | `src/cap.rs` | 3 Mbps: a window of exactly 375,000 bytes passes, 375,001 fails and is not added (75,000 then passes, the sum 375,000); a sample at exactly `p(f) - ts` is outside, one tick later inside |
 | `window_187500` | `src/cap.rs` | AV1 2.0, 1.5 Mbps (`cap_kbps` 1500): a window of exactly 187,500 bytes passes, 187,501 fails |
-| `ladder` | `src/cap.rs` | step 2 kept when steps 0-1 fail and the next frame restarts at `q`; all five fail is `RateCap`; `q` 10 asks 10 then 0; retry 1 starts at `q - 15` and counts as lowered |
-| `share_cfr` | `src/cap.rs` | 640x360 at 30 fps, 3 Mbps: frames of 12,900 B at `q` and 9,200 B below keep 60 frames at the second step and the window never passes 375,000 (the greedy rule failed frame 30) |
-| `share_fallback` | `src/cap.rs` | no step within the share: the first that fits is kept and encoded again when it was not the last call; no second encode when it was; a second encode that no longer fits is `RateCap` |
-| `share_skipped_without_delta` | `src/cap.rs` | without a gap the share is not checked; with one the same frame walks the ladder and falls back |
-| `share_m4a_trace` | `src/cap.rs` | the CI trace at `ts` 15360, `Δ` 512 (share 12,500 B): without the share 29 frames of 12,900 B (374,100 B) leave no step of frame 30 (q85 12,594 B, q25 3,427 B) inside 375,000; with it 60 frames at 12,900 B (q85) and 9,203 B (q70) all keep q70, the window peaks at 30 x 9,203 = 276,090 B, `lowered` 60 |
-| `share_fallback_golden` | `src/cap.rs` | `ts` 15360, `Δ` 512, every step 13,000 B or more: q85 (20,000 B) kept after calls 85, 70, 55, 40, 25, 85; window 20,000 B, `lowered` 0 |
-| `share_vfr` | `src/cap.rs` | `ts` 600, gaps 15, 25, 10 for 91 frames, q70 exactly at the share `625 * Δ` and q85 twice it: q70 every frame; the window, recomputed in the test, is 375,000 B exactly from frame 35 and 371,875 B at the last frame (previous gap); q70 one byte over its share goes to q55 |
 | `single_frame` | `src/cap.rs` | no gap: only `5U >= 4B` (`B` 540,000 passes, 540,001 fails); the same frame with a gap fails |
-| `errors` | `src/cap.rs` | `ts = 0`, a repeated or decreasing `pts`, a 302nd frame in one second (`Timing`), and `encode`'s own error |
+| `errors` | `src/cap.rs` | `ts = 0`, a repeated or decreasing `pts`, a 302nd frame in one second (`Timing`) |
 | `av1_levels` | `src/cap.rs` | every row of the level table in [pipeline.md](pipeline.md); reserved indices and 5.0 and above are `LevelLimit`; the display rates of the design rows (640x360 at 30 and 60, 1080p at 60) fit their levels |
 | `mdcv_vector` | `src/sei.rs` | the BT.2020 and Display P3 1000/0.005 cd/m2 vectors of [pipeline.md](pipeline.md), each value worked by hand |
 | `mdcv_edges` | `src/sei.rs` | the largest chromaticity (49999) and minimum luminance (2,621,439,999) that fit, one more (and `u32::MAX`) is `Unsupported(Sei)`; the largest maximum luminance; 23 and 25 bytes; rounding up and down |
-| `table` | `src/sei.rs` | dropped types give nothing; 5, 136, 147, 148 as private type 6 bytes; CLL byte for byte; T.35, frame packing and other types are `Sei`; the Dolby Vision T.35 prefix is `DolbyVision`; wrong CLL and MDCV sizes |
-| `persisting_state_and_order` | `src/sei.rs` | MDCV, CLL, private order; a CLL on a dropped picture is carried on the next kept one and its UDU is not; an error leaves the state unchanged |
-| `isobmff_mapping`, `hevc_mapping`, `av1_mapping`, `yuvscale_mapping` | `src/error.rs` | the error tables of [pipeline.md](pipeline.md); every audio sample table isobmff refuses, and a `traf` `sgpd` or `sbgp`, is `SampleTable` |
+| `table` | `src/sei.rs` | dropped types give nothing; 5, 136, 147, 148 as private type 6 bytes; CLL byte for byte; T.35, frame packing and other types are `Sei`; the Dolby Vision T.35 prefix is `DolbyVision`; wrong CLL and MDCV sizes; the changed flag is set by 147, 148 and a new CLL, not by 5, 136 or the same CLL again |
+| `persisting_state_and_order` | `src/sei.rs` | MDCV, CLL, private order; a CLL on a dropped picture is carried on the next kept one and its UDU is not, and that picture reports the change; an error leaves the state unchanged |
+| `isobmff_mapping`, `hevc_mapping`, `av1_mapping`, `yuvscale_mapping` | `src/error.rs` | the error tables of [pipeline.md](pipeline.md), av1's `RateCap` as `Unsupported(RateCap)`; every audio sample table isobmff refuses, and a `traf` `sgpd` or `sbgp`, is `SampleTable` |
 | `keep_check_boundaries`, `keep_original_display` | `src/error.rs` | `keep_check`: exactly 80% (80 of 100, 800,000 of 1,000,000) and below it (80 of 101) pass and one byte more is `KeepOriginal(Measured, ..)`; 0 source bytes passes only an empty copy; `u64::MAX` in either place and at exactly 80% of it does not overflow; the Display text is codes and counts |
 | `budget_edge`, `thread_split` | `src/pipeline.rs` | the shares sum to 768 MiB, one byte less is `LimitExceeded`; the decode and encode thread split from 0 to 64 threads |
 | `params_range` | `src/pipeline.rs` | `q` 101 and `r` 3 are `Invalid("params")`; `q` 100 with `r` 2 passes the check |

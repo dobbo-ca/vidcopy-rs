@@ -12,15 +12,20 @@ Status: first release in progress. `encode_av1` copies an HEVC source with one v
 AV1, with its AAC (`mp4a`) audio, timed metadata (`mebx`) and time code (`tmcd`) tracks copied sample for sample, the `tref` of every track and its raw metadata boxes
 (`udta`, `meta`, `uuid`) byte for byte and its `tapt` scaled. Other tracks and codecs, raw boxes isobmff cannot place, other top-level, `moov` or audio-track boxes and `iloc` file
 offsets fail closed with an `Unsupported` code (docs/pipeline.md, Probe); the boxes inside the
-video track that the re-encode rebuilds are not carried over. The pipeline crates are git dependencies pinned by
-rev:
+video track that the re-encode rebuilds are not carried over. The video is coded with key and
+inter frames by av1-rs's video encoder (its `unstable-video` feature): a key frame at least every
+60 frames, at the start of every 2 s fragment and after any change of a persisting HDR or
+private SEI message; the encoder's rate cap holds each second within the AV1 level's bitrate,
+lowering a frame's quality by 15 or 30 when it must. Key frames are sync samples; inter frames
+are marked as depending on earlier ones (docs/pipeline.md). The pipeline crates are git
+dependencies pinned by rev:
 
 | Module | What |
 |---|---|
 | `rate` | frame-rate class, target rate and kept frames; `rate::plan` and its O(1)-memory streaming core |
 | `timing` | `timing::end`: the end of the source, where the copy's last frame ends |
 | `scale` | `scale::size`: the copy's luma size; `scale::siting`: its chroma siting |
-| `cap` | `cap::ByteCap`: the all-intra AV1 copy's bitrate cap and compressed-size bound, held by a quality ladder; `cap::Level::av1`: the AV1 level table |
+| `cap` | `cap::ByteCap`: the check of the AV1 copy's compressed-size bound and bitrate cap after each frame (the encoder's own rate cap holds the bitrate); `cap::Level::av1`: the AV1 level table |
 | `sei` | `sei::State`: HEVC SEI messages to AV1 metadata OBUs |
 | `encode_av1` | the AV1 copy: demux, HEVC decode, keep or drop, scale, AV1 encode, fragmented MP4 |
 | root | `Params`, `Limits`, `Head`, `Copied` and `Error`, with each pipeline crate's errors mapped to its codes; `keep_check`: a copy that saves less than 20% of the source's bytes is `Error::KeepOriginal` (docs/pipeline.md, Keep the original) |

@@ -13,7 +13,9 @@ metadata boxes (`udta`, `meta`, `uuid`) byte for byte, and the video `tapt` scal
 
 The four crates are git dependencies pinned by `rev` (`Cargo.toml`); the only crates.io crate in
 the tree is `rayon`, through yuvscale. hevc-rs and av1-rs pin the same isobmff-rs rev, so the
-tree holds one isobmff copy and a demux fix reaches every crate at once.
+tree holds one isobmff copy and a demux fix reaches every crate at once. av1-rs is built with
+its `unstable-video` feature, the video encoder (`VideoEncoder`), whose API may change in any
+av1-rs release; the rev pin holds it.
 
 ## Types
 
@@ -60,22 +62,28 @@ One reader serves every walk; nothing grows with the length of the source.
    short side in `16..=2160`).
 3. Walk A, presentation order: `timing::end` and the rate classifier.
 4. Walk B, presentation order: `Keeper` gives the kept frames, `g_min` and `s_max`; then
-   `scale::size`, av1 `choose_level` on the copy's size and kept timing, and `ByteCap` for that
-   level.
+   `scale::size`, av1 `choose_level` on the copy's size and kept timing (a `min_gap` of `g_min`,
+   or 1 s when one frame is kept, which gives the same level as none), and `ByteCap` for that
+   level. The level is chosen before the encoder is made, so a copy above 4.1 is
+   `LevelLimit` whatever its encoder would need.
 5. Edit list through isobmff `copy_edits` (a rate other than 1 was refused in the probe); the copy's
    first frame starts at the first kept `pts` plus the decode shift `S`, and a source lead (an
    empty edit of more than 0 ticks) stays the copy's own empty edit. A lead before a `media_time`
    above 0, or with `S` above 0, is `Timing`. The video `tapt`, when there is
    one, is isobmff `TrackAperture::read`, scaled by the coded sizes (`TrackAperture::scaled`).
+   Then the scaler and one av1 `VideoEncoder` for the whole copy (Encoder, below); its `av1C` is
+   the encoder's four bytes and sequence header, and its level must be the one chosen in step 4
+   (else `Malformed("av1 level")`).
 6. Walk C, decode order: each sample goes to the hevc decoder, tagged with its decode number;
    each output picture is checked against a third walk of the presentation times (order, size,
    depth, colour codes equal to the `hvcC` VUI). Order: the k-th output picture must carry the
    decode number of the k-th sample in presentation order (equal times in decode order), or
    `Timing("timing: output order")`, equal times included. Its SEI updates the `sei` state,
    and a dropped picture stops there. A kept one is scaled (none when size and siting are
-   unchanged), encoded all-intra by av1 (`Speed::Fast` from 2026-12-19, `Default` before) inside
-   `ByteCap::push` with its metadata OBUs, and pushed to isobmff `MovieWriter`. A fragment is cut
-   when `floor((pts - p0) / 2 ts)` changes, `p0` the first kept `pts`. Before the cut, every
+   unchanged), encoded by the video encoder with its metadata OBUs, checked by
+   `ByteCap::check`, and pushed to isobmff `MovieWriter`. A fragment is cut when
+   `floor((pts - p0) / 2 ts)` changes, `p0` the first kept `pts`; the cut is decided before the
+   encode, because a fragment starts with a key frame. Before the cut, every
    sample of a copied track whose decode time is before the new fragment's first `pts` (each in its own
    timescale, edit lists left out) goes into the fragment being closed, in decode order.
 7. After the decoder flush: the output count must equal the sample count and every kept frame
@@ -83,11 +91,15 @@ One reader serves every walk; nothing grows with the length of the source.
    fragment, then the writer returns the head. Last, the keep check (above).
 
 Each sample's duration is the next kept `pts` minus its own; the last one ends at
-`timing::end`. Sample flags are `video_flags(true, true, false)`, `0x0240_0000`: every sample
-is a sync sample that depends on no other (`sample_depends_on` 2) and may be depended on
-(`sample_is_depended_on` 1), since every frame is a key frame whose `refresh_frame_flags` is
-0xFF (AV1 5.9.2), so other samples may refer to it. The `av01` entry keeps `pasp`, `mdcv`,
-`clli`, `amve` whole; `clap` and the `tkhd` size are scaled exactly; `colr` is `nclx` from the VUI.
+`timing::end`. A key frame's sample flags are `video_flags(true, true, false)`, `0x0240_0000`:
+a sync sample that depends on no other (`sample_depends_on` 2) and may be depended on
+(`sample_is_depended_on` 1), its `refresh_frame_flags` 0xFF (AV1 5.9.2). An inter frame's are
+`video_flags(false, false, false)`, `0x0141_0000`: not a sync sample, depends on others
+(`sample_depends_on` 1) and may be depended on (`sample_is_depended_on` 1), since every frame
+of the encoder refreshes at least one reference slot. The composition offset is 0 and there is
+no reorder: the encoder returns each frame's unit at once, shown, with no flush. The `av01`
+entry keeps `pasp`, `mdcv`, `clli`, `amve` whole; `clap` and the `tkhd` size are scaled
+exactly; `colr` is `nclx` from the VUI.
 
 Audio samples keep their bytes, durations and flags (`WriteSample::copy`); the `mp4a` entry,
 `hdlr` and `sgpd` boxes are copied byte for byte, and the `smhd` balance is kept. The audio edit list
@@ -106,6 +118,29 @@ source has it. The `tref` of every track (a `cdsc` on a `mebx` track, a `tmcd` o
 track) is copied byte for byte after `tkhd` and `edts`; the track ids are the source's, so each
 reference names the same track. A reference of 0 is copied as it is.
 
+## Encoder
+
+One av1 `VideoEncoder` codes the copy: key frames and inter frames, in presentation order, each
+returned at once (no delay, no flush). It is made once per call with:
+
+- `VideoFormat`: the copy's size, the source bit depth, `Layout::Yuv420` and the VUI's colour
+  codes, range and siting.
+- `quality`: `q - 15r` (at least 0); `r` is the gate retry, each retry a new copy and a new
+  encoder.
+- `speed`: `Speed::Fast` (from 2026-12-19, `Default` before).
+- `timing`: the `VideoTiming` the level was chosen with (step 4); every kept `pts` holds to it.
+- `key_interval`: 60, the interval av1-rs's own video benches use.
+- `rate_cap`: the level's bitrate over 1 s, `max_bytes = cap_kbps * 125` and `window = ts`
+  (docs/cap.md).
+
+Each kept frame goes in with its `pts` minus `p0` (so the encoder's clock starts at 0) and its
+metadata OBUs. It is a key frame when it is the first, when it starts a fragment, when a
+persisting SEI message changed since the last kept frame (dropped pictures included; SEI,
+below), or when 60 frames have passed since the last key frame. Every 2 s fragment so starts
+with a key frame; at 30 fps and below the interval falls inside a fragment only on a clock a
+little fast. Only a key frame's unit carries the sequence header; it is the same on every key
+frame and is the one in the `av1C`.
+
 ## Budgets
 
 | Share | `max_alloc` | Notes |
@@ -114,7 +149,7 @@ reference names the same track. A reference of 0 is copied as it is.
 | decode | 352 MiB | hevc, its DPB the only picture queue |
 | scale | 32 MiB | yuvscale |
 | frames | 128 MiB | vidcopy's buffers: one source picture, the copy picture (8 and 16 bit), the largest sample |
-| encode | 160 MiB | av1, one frame at a time |
+| encode | 160 MiB | av1: the video encoder's stream (4 reference frames, the quarter-size planes of the latest, the timing and rate cap rings), held for the whole copy, plus one frame's working set |
 | mux | 32 MiB | isobmff writer, one 2 s fragment (audio included) |
 | total | 768 MiB | the least `max_alloc` a call accepts |
 
@@ -190,6 +225,7 @@ no crate's error maps to it). Each crate's error maps as follows.
 | | `InvalidData(d)`; `InterSlice`; `NoPicture`; a future variant | `Malformed(d)`; `Malformed("inter slice")`; `Malformed("no picture")`; `Malformed("hevc")` |
 | | `Cancelled` | `Cancelled` |
 | av1 | `LevelLimit` | `Unsupported(LevelLimit)` |
+| | `RateCap` (a frame over the rate cap at `quality`, minus 15 and minus 30) | `Unsupported(RateCap)` |
 | | `AllocLimit`, `OutOfMemory`, `WidthLimit`, `HeightLimit`, `PixelLimit` | `LimitExceeded` |
 | | `Cancelled` | `Cancelled` |
 | | `InvalidInput(d)`, `Invalid(d)`, `Unsupported(d)`, `Container(d)`; `MetadataLimit`; `Truncated`; `InterFrame` | `Malformed(d)`; `Malformed("av1 metadata limit")`; `Malformed("truncated")`; `Malformed("inter frame")`. vidcopy only encodes, so these are bugs. |
@@ -198,7 +234,9 @@ no crate's error maps to it). Each crate's error maps as follows.
 | | `Cancelled` | `Cancelled` |
 
 The other `Unsupported` codes (`Sei`, `Colour`, `Size`, `PositionalBox`, `MetadataSize`,
-`SampleEntryBox`, `TrackType`, `DolbyVision`) are vidcopy's own probe results, and `SampleEntryBox` and `TrackType` also come from the isobmff details above.
+`SampleEntryBox`, `TrackType`, `DolbyVision`) are vidcopy's own probe results, and
+`SampleEntryBox` and `TrackType` also come from the isobmff details above.
+`RateCap` also comes from vidcopy's byte check (`docs/cap.md`).
 
 ## SEI to AV1 metadata (`sei`)
 
@@ -230,9 +268,10 @@ The time code goes into the private type only: av1-rs does not write `metadata_t
 (timecode), whose payload is bit-packed.
 
 **Persisting messages.** 137, 144, 147 and 148 persist. The latest message of each type, on any
-picture, dropped ones included, is in effect; every AV1 frame is a key frame, so every kept frame
-carries all of them. 5 and 136 go only on their own picture's frame, and are lost with a dropped
-picture.
+picture, dropped ones included, is in effect, and every kept frame, key or inter, carries all of
+them. `update` also says whether the messages in effect changed (a new value, not an exact
+repeat); the first kept frame after a change, on a kept or a dropped picture, is coded as a key
+frame. 5 and 136 go only on their own picture's frame, and are lost with a dropped picture.
 
 **Order in a frame.** MDCV, CLL, then the private messages: 147 and 148 in effect first, then
 this picture's 5 and 136 in bitstream order. An exact repeat of a 5 or 136 message on one
@@ -268,11 +307,10 @@ Vector: x265 `master-display` `G(8500,39850)B(6550,2300)R(35400,14600)WP(15635,1
 
 ## AV1 level table (`cap::Level::av1`)
 
-`Level::av1(seq_level_idx)` gives the byte cap's numbers (`docs/cap.md`) of a Main-tier level,
-from the spec's Annex A.3 table (as in libaom `av1_level_defs`). 4.1 is the highest level a copy
-may use until a level 5 copy is proven to decode on hardware; any other index (5.0 and above,
-or one the spec leaves undefined) is
-`Unsupported(LevelLimit)`.
+`Level::av1(seq_level_idx)` gives the byte check's and the rate cap's numbers (`docs/cap.md`)
+of a Main-tier level, from the spec's Annex A.3 table (as in libaom `av1_level_defs`). 4.1 is
+the highest level a copy may use until a level 5 copy is proven to decode on hardware; any
+other index (5.0 and above, or one the spec leaves undefined) is `Unsupported(LevelLimit)`.
 
 | Level | `seq_level_idx` | `cap_kbps` | `main_cr` | `max_display_rate` |
 |---|---|---|---|---|

@@ -6,7 +6,7 @@
 //! - [`rate`]: the frame-rate class, the target rate and the kept frames (`docs/rate.md`).
 //! - [`timing`]: the end of the source, where the copy's last frame ends.
 //! - [`scale`]: the copy's luma size and its chroma siting.
-//! - [`cap`]: the byte cap of the all-intra AV1 copy (`docs/cap.md`) and the AV1 level table.
+//! - [`cap`]: the byte check of the AV1 copy (`docs/cap.md`) and the AV1 level table.
 //! - [`sei`]: HEVC SEI messages to AV1 metadata OBUs.
 //! - [`Params`], [`Limits`], [`Head`], [`Copied`]: the types of the pipeline call; [`keep_check`],
 //!   [`Keep`] and [`KeepStage`]: the 20% saving rule.
@@ -50,9 +50,10 @@ pub struct Params {
     pub short_side_cap: Option<u32>,
     /// Keep every frame instead of at most 30 per second.
     pub full_frame_rate: bool,
-    /// The AV1 quality (`0..=100`), the top of the byte cap's ladder (`docs/cap.md`).
+    /// The AV1 quality (`0..=100`); the encoder's rate cap may lower a frame's by 15 or 30
+    /// (`docs/cap.md`).
     pub q: u8,
-    /// The gate retry number (`0..=2`): the ladder starts at `q - 15r`.
+    /// The gate retry number (`0..=2`): the copy is encoded at `q - 15r`.
     pub r: u32,
 }
 

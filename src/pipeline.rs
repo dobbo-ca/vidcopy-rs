@@ -35,6 +35,11 @@ const MUX: usize = 32 * MIB;
 /// Every share together: 768 MiB.
 const TOTAL: usize = 768 * MIB;
 
+/// Most frames from one AV1 key frame to the next: the interval av1-rs's own video benches use.
+/// Every 2 s fragment also starts with a key frame (`Frames::picture`), so the interval adds a key
+/// frame inside a fragment only above about 30 fps.
+const KEY_INTERVAL: u32 = 60;
+
 /// The most bytes of raw metadata boxes a source may have.
 const RAW_CAP: u64 = 16 << 20;
 /// The largest single box vidcopy reads whole: the headers, `hvcC`, `pasp`, `mdcv`, `clli`,
@@ -272,22 +277,20 @@ fn encode<R: Read + Seek, W: Write>(
         keeper.push(pts(&s?)?)?;
     }
     keeper.finish()?;
+    // The video encoder needs a gap: with one kept frame, 1 s, which gives the same level as
+    // none (the picture size bounds every rate check of the level at one frame per second).
     let timing = av1::VideoTiming {
         timescale: ts,
-        min_gap: keeper.g_min(),
+        min_gap: Some(keeper.g_min().unwrap_or(u64::from(ts))),
         max_frames_per_second: keeper.s_max(),
     };
 
-    // Level and byte cap.
+    // Level and byte check; the level before the encoder, so that a copy above 4.1 is
+    // `LevelLimit` whatever its encoder would need.
     let size = scale::size(src_size.0, src_size.1, params.short_side_cap)?;
-    let level = cap::Level::av1(av1::choose_level(
-        size.0,
-        size.1,
-        &timing,
-        None,
-        &av1_limits,
-    )?)?;
-    let bytecap = ByteCap::new(level, size.0, size.1, ts, params.q, params.r)?;
+    let seq_level_idx = av1::choose_level(size.0, size.1, &timing, None, &av1_limits)?;
+    let level = cap::Level::av1(seq_level_idx)?;
+    let bytecap = ByteCap::new(level, size.0, size.1, ts)?;
 
     // Edits: AV1 has no reorder, so delta is 0 (design 7.3). The probe refused a rate other than 1.
     let edits = copy_edits(&track.edits, 0, i128::from(p0), p_end, ts, movie.timescale)?;
@@ -371,38 +374,63 @@ fn encode<R: Read + Seek, W: Write>(
     };
     let bufs = Buffers::new(src_size, size, depth, scaler.is_some(), max_sample)?;
 
+    // The encoder: one stream for the copy, key and inter frames, at `q - 15r` (the gate retry
+    // `r`), under av1's own rate cap of the level's bitrate over 1 s.
+    let color = av1::ColorInfo {
+        color_primaries: vui.colour_primaries,
+        transfer_characteristics: vui.transfer_characteristics,
+        matrix_coefficients: vui.matrix_coeffs,
+        color_range: vui.video_full_range,
+        chroma_sample_position: position as u8,
+    };
+    let format = av1::VideoFormat {
+        width: size.0,
+        height: size.1,
+        bit_depth: depth,
+        layout: av1::Layout::Yuv420,
+        color,
+    };
+    let quality = u32::from(params.q).saturating_sub(params.r.saturating_mul(15));
+    let max_bytes = u64::from(level.cap_kbps).checked_mul(125).ok_or(TIMING)?;
+    let opts = av1::VideoOptions {
+        quality: u8::try_from(quality).unwrap_or(0),
+        // `Fast` from 2026-12-19 (`Default` before).
+        speed: av1::Speed::Fast,
+        timing,
+        key_interval: KEY_INTERVAL,
+        rate_cap: Some(av1::RateCap {
+            max_bytes,
+            window: u64::from(ts),
+        }),
+    };
+    let enc = av1::VideoEncoder::new(&format, &opts, &av1_limits)?;
+    // `seq_level_idx[0]`, the low 5 bits of the second `av1C` byte: the level chosen above.
+    let [_, profile_level, _, _] = enc.av1c();
+    if profile_level & 0x1f != seq_level_idx {
+        return Err(Error::Malformed("av1 level"));
+    }
+    let av1c = [enc.av1c().as_slice(), enc.sequence_header()].concat();
+
     // Walk C with its timeline: decode order in, output order out.
     let mut frames = Frames {
         timeline: Timeline::new(track, sh, &demux, cancel, target, params.full_frame_rate)?,
         kept: Timeline::new(track, sh, &demux, cancel, target, params.full_frame_rate)?,
         next_kept: None,
         sei: sei::State::default(),
+        persist_changed: false,
         mdcv: mdcv.as_deref().map(box_payload),
         clli: clli.as_deref().map(box_payload),
         src: info.clone(),
         vui,
-        color: av1::ColorInfo {
-            color_primaries: vui.colour_primaries,
-            transfer_characteristics: vui.transfer_characteristics,
-            matrix_coefficients: vui.matrix_coeffs,
-            color_range: vui.video_full_range,
-            chroma_sample_position: position as u8,
-        },
+        color,
         size,
         scaler,
         scale_limits,
         dst8: bufs.dst8,
         out16: bufs.out16,
         cap: bytecap,
-        opts: av1::EncodeOptions {
-            quality: params.q,
-            // `Fast` from 2026-12-19 (`Default` before).
-            speed: av1::Speed::Fast,
-            still_picture: false,
-            video: Some(timing),
-        },
+        enc,
         av1_limits,
-        seq: None,
         p0,
         p_end,
         ts,
@@ -412,7 +440,6 @@ fn encode<R: Read + Seek, W: Write>(
         cancel,
     };
     frames.next_kept = frames.kept.next_kept()?;
-    let av1c_cell = OnceCell::new();
     let spec_cell = OnceCell::new();
     let mut out = Mux {
         writer: None,
@@ -420,7 +447,7 @@ fn encode<R: Read + Seek, W: Write>(
             inner: av1_body,
             n: 0,
         }),
-        av1c: &av1c_cell,
+        av1c: &av1c,
         spec: &spec_cell,
         mvhd: &mvhd,
         template,
@@ -1123,7 +1150,7 @@ impl<'a, R: Read + Seek> Timeline<'a, R> {
 
 /// A kept frame, encoded, for the writer.
 struct Kept {
-    enc: av1::Encoded,
+    unit: av1::Unit,
     pts: i64,
     sample: WriteSample,
     /// The frame starts a new fragment.
@@ -1139,6 +1166,9 @@ struct Frames<'a, R> {
     /// The `pts` of the next kept frame.
     next_kept: Option<i64>,
     sei: sei::State,
+    /// The persisting SEI messages changed since the last kept frame (dropped pictures
+    /// included): the next kept frame is a key frame.
+    persist_changed: bool,
     /// The payloads of the source entry's `mdcv` and `clli`, which every MDCV and CLL SEI
     /// message must equal.
     mdcv: Option<&'a [u8]>,
@@ -1153,10 +1183,8 @@ struct Frames<'a, R> {
     dst8: Vec<u8>,
     out16: Vec<u16>,
     cap: ByteCap,
-    opts: av1::EncodeOptions,
+    enc: av1::VideoEncoder,
     av1_limits: av1::Limits,
-    /// Frame 0's sequence header; every later one must equal it.
-    seq: Option<Vec<u8>>,
     p0: i64,
     p_end: i128,
     ts: u32,
@@ -1169,7 +1197,9 @@ struct Frames<'a, R> {
 
 impl<R: Read + Seek> Frames<'_, R> {
     /// One output picture: the order, format, colour and SEI checks, then for a kept frame the
-    /// scale and the byte-capped encode.
+    /// scale, the encode and the byte check. A kept frame is a key frame when it starts a
+    /// fragment, when a persisting SEI message changed since the last kept frame, or when the
+    /// encoder's 60-frame key interval since the last key frame is reached.
     fn picture(&mut self, tag: u64, pic: &hevc::Picture) -> Result<Option<Kept>, Error> {
         let (pts, keep) = self.timeline.pair(tag)?;
         self.outputs = self.outputs.checked_add(1).ok_or(OUTPUT_COUNT)?;
@@ -1185,8 +1215,9 @@ impl<R: Read + Seek> Frames<'_, R> {
         if colour_key(&vui) != colour_key(&self.vui) {
             return Err(COLOUR);
         }
-        let md = self.sei.update(&pic.sei)?;
+        let (md, changed) = self.sei.update(&pic.sei)?;
         check_hdr_boxes(&pic.sei, self.mdcv, self.clli)?;
+        self.persist_changed |= changed;
         if !keep {
             return Ok(None);
         }
@@ -1224,36 +1255,44 @@ impl<R: Read + Seek> Frames<'_, R> {
             strides: [w, c, c],
             color: self.color,
         };
-        let (opts, lim, cancel) = (self.opts, &self.av1_limits, self.cancel);
-        let mut last = None;
-        self.cap.push(pts, delta, |quality| {
-            let opts = av1::EncodeOptions { quality, ..opts };
-            let e = av1::encode_with_metadata(&img, &opts, &md, lim, cancel)?;
-            let sample_bytes = u64::try_from(e.sample().len()).map_err(|_| TIMING)?;
-            let seq = u64::try_from(e.sequence_header.len()).map_err(|_| TIMING)?;
-            let size = cap::Encoded {
-                sample_bytes,
-                frame_obu_bytes: sample_bytes.saturating_sub(seq),
-            };
-            last = Some(e);
-            Ok::<_, Error>(size)
-        })?;
-        let enc = last.ok_or(Error::Malformed("encode"))?;
-        if *self.seq.get_or_insert_with(|| enc.sequence_header.clone()) != enc.sequence_header {
-            return Err(Error::Malformed("sequence header changed"));
-        }
+        // The fragment cut comes before the encode: a fragment starts with a key frame.
         let frag = fragment(pts, self.p0, self.ts)?;
         let cut = frag > self.fragment;
         self.fragment = self.fragment.max(frag);
+        let changed = std::mem::take(&mut self.persist_changed);
+        // `p0` is the first kept frame's `pts`, so the encoder's clock starts at 0.
+        let rel = u64::try_from(sub(i128::from(pts), i128::from(self.p0))?).map_err(|_| TIMING)?;
+        let frame = av1::VideoFrame {
+            image: img,
+            pts: rel,
+            force_key: cut || changed,
+            metadata: &md,
+        };
+        let unit = self.enc.encode(&frame, &self.av1_limits, self.cancel)?;
+        // The frame's OBUs: a key unit also carries the sequence header.
+        let sample_bytes = u64::try_from(unit.sample().len()).map_err(|_| TIMING)?;
+        let seq = if unit.key {
+            self.enc.sequence_header().len()
+        } else {
+            0
+        };
+        let seq = u64::try_from(seq).map_err(|_| TIMING)?;
+        let size = cap::Encoded {
+            sample_bytes,
+            frame_obu_bytes: sample_bytes.saturating_sub(seq),
+        };
+        self.cap.check(pts, delta, size)?;
+        // A key frame (`refresh_frame_flags` 0xFF, AV1 5.9.2) is a sync sample that depends on
+        // none; an inter frame depends on earlier ones. Every frame refreshes at least one
+        // reference slot, so each may be depended on (`sample_is_depended_on` 1).
+        let flags = video_flags(unit.key, unit.key, false);
         Ok(Some(Kept {
-            enc,
+            unit,
             pts,
             sample: WriteSample {
                 duration,
                 cto: 0,
-                // Sync, depends on none, and may be depended on (`sample_is_depended_on` 1):
-                // every frame is a key frame with `refresh_frame_flags` 0xFF (AV1 5.9.2).
-                flags: video_flags(true, true, false),
+                flags,
             },
             cut,
         }))
@@ -1358,11 +1397,12 @@ struct AudioWalk<'a, R: Read + Seek> {
     walk: Peekable<isobmff::Samples<'a, Shared<'a, R>>>,
 }
 
-/// The writer, made at the first kept frame (it needs that frame's `av1C`).
+/// The writer, made at the first kept frame.
 struct Mux<'a, R: Read + Seek, W> {
     writer: Option<MovieWriter<'a, W>>,
     body: Option<W>,
-    av1c: &'a OnceCell<Vec<u8>>,
+    /// The encoder's `av1C`: its four bytes, then the sequence header OBU.
+    av1c: &'a [u8],
     spec: &'a OnceCell<MovieSpec<'a>>,
     mvhd: &'a [u8],
     /// The video track; `av1c` is filled at the first frame.
@@ -1406,14 +1446,11 @@ impl<R: Read + Seek, W: Write> Mux<'_, R, W> {
 
     fn push(&mut self, k: Kept) -> Result<(), Error> {
         if self.writer.is_none() {
-            let (av1c_cell, spec_cell) = (self.av1c, self.spec);
-            let av1c = [k.enc.av1c.as_slice(), k.enc.sequence_header.as_slice()].concat();
-            let _ = av1c_cell.set(av1c);
-            let av1c = av1c_cell.get().ok_or(WRITER)?;
+            let spec_cell = self.spec;
             let _ = spec_cell.set(MovieSpec {
                 mvhd: self.mvhd,
                 video: Av1Track {
-                    av1c,
+                    av1c: self.av1c,
                     ..self.template
                 },
                 audio: self.copied,
@@ -1429,7 +1466,7 @@ impl<R: Read + Seek, W: Write> Mux<'_, R, W> {
             self.writer.as_mut().ok_or(WRITER)?.cut()?;
         }
         let w = self.writer.as_mut().ok_or(WRITER)?;
-        w.push(self.id, k.sample, k.enc.sample())?;
+        w.push(self.id, k.sample, k.unit.sample())?;
         Ok(())
     }
 }
