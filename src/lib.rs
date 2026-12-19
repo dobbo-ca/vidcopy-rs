@@ -38,7 +38,7 @@ pub use error::{Error, Keep, KeepStage, Unsupported, keep_check};
 pub use pipeline::encode_av1;
 
 // The copy without the keep check, for the fixture tests that read a copy the check would
-// refuse. Not part of the API.
+// refuse, and the copy with a given rate cap, for the RateCap test. Not part of the API.
 #[cfg(feature = "fixtures")]
 #[doc(hidden)]
 pub use pipeline::{encode_av1_capped, encode_av1_unchecked};

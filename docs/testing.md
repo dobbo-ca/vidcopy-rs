@@ -96,10 +96,10 @@ messages. Hashes of all three types with a repeat, and a hash in the `hvcC`, cop
 Cancel set when the copy seeks to the third video sample of `m4_full.mp4` is `Cancelled`. The peak heap of the `m4.mov` and `m4_8s.mov`
 copies (body to a buffer reserved up front) is within 10%, and the 8 s copy has 4 fragments.
 A copy of `m4_8s.mov` through `encode_av1_capped` (a `fixtures`-feature function, hidden from
-the docs, that sets av1's rate cap to 1,000 bytes a second) is `Unsupported(RateCap)` in the
-first 1 s window: nothing is written to the body (the writer writes a fragment only at a cut,
-the first at 2 s, or at the end), and a reader counting the bytes the copy reads shows less than
-half the source read (a whole copy reads every sample).
+the docs, that sets av1's rate cap to 1,000 bytes a second) is `Unsupported(RateCap)` and stops
+early: nothing is written to the body (the writer is made only when the first frame passes, and
+it writes a fragment only at a cut, the first at 2 s, or at the end), and a reader counting the
+bytes the copy reads shows less than half the source read (a whole copy reads every sample).
 Four 2184x1080 10-bit frames of noise (about the largest default copy), each shifted one chroma
 sample from the last, encode through av1's `VideoEncoder` (`Speed::Fast`, `q` 75, 8 threads,
 key interval 60, without the copy's rate cap): a key frame, two inter frames and a key frame
