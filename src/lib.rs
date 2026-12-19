@@ -8,7 +8,8 @@
 //! - [`scale`]: the copy's luma size and its chroma siting.
 //! - [`cap`]: the byte cap of the all-intra AV1 copy (`docs/cap.md`) and the AV1 level table.
 //! - [`sei`]: HEVC SEI messages to AV1 metadata OBUs.
-//! - [`Params`], [`Limits`], [`Head`]: the types of the pipeline call.
+//! - [`Params`], [`Limits`], [`Head`], [`Copied`]: the types of the pipeline call; [`keep_check`],
+//!   [`Keep`] and [`KeepStage`]: the 20% saving rule.
 //!
 //! Everything is exact integer arithmetic; no floats appear in rate or timing code.
 #![deny(unsafe_code)]
@@ -33,8 +34,14 @@ pub mod scale;
 pub mod sei;
 pub mod timing;
 
-pub use error::{Error, Unsupported};
+pub use error::{Error, Keep, KeepStage, Unsupported, keep_check};
 pub use pipeline::encode_av1;
+
+// The copy without the keep check, for the fixture tests that read a copy the check would
+// refuse. Not part of the API.
+#[cfg(feature = "fixtures")]
+#[doc(hidden)]
+pub use pipeline::encode_av1_unchecked;
 
 /// What the copy is. Only the fields the AV1 copy reads; there is no full-quality option yet.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -87,6 +94,16 @@ impl Default for Limits {
 /// The head of a copy (`ftyp`, `moov`, `sidx`): the stored copy is the head followed by
 /// the body the pipeline wrote.
 pub type Head = Vec<u8>;
+
+/// A finished copy: its head, and its size in bytes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Copied {
+    /// The head; the stored copy is the head followed by the body the call wrote.
+    pub head: Head,
+    /// Every byte of the copy: the head and the body. A caller passes it to [`keep_check`] for
+    /// another copy it makes of the same source; each copy is checked on its own.
+    pub bytes: u64,
+}
 
 /// Checked `i128` arithmetic for the timestamp rules. Every product in them fits `i128` for
 /// timestamps within `i64` and a `u32` timescale (`docs/rate.md`, Arithmetic), so these never fail

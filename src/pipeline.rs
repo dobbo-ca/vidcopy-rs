@@ -21,7 +21,7 @@ use isobmff::{
 use crate::arith::{floor_div, mul, sub};
 use crate::cap::{self, ByteCap};
 use crate::rate::{self, Classifier, Keeper};
-use crate::{Error, Head, Limits, Params, Unsupported, scale, sei, timing};
+use crate::{Copied, Error, Head, Limits, Params, Unsupported, keep_check, scale, sei, timing};
 
 const MIB: usize = 1 << 20;
 /// The `max_alloc` shares (`docs/pipeline.md`, Budgets): demux, HEVC decode, scaler, vidcopy's
@@ -77,8 +77,12 @@ const DOLBY: Error = Error::Unsupported(Unsupported::DolbyVision);
 const WRITER: Error = Error::Malformed("writer");
 
 /// Writes the AV1 copy of the HEVC video in `src`: the body (the movie fragments) goes to
-/// `av1_body` as it is made and the head (`ftyp`, `moov`, `sidx`) is returned. The stored copy is
-/// the head followed by the body; on `Err` the caller discards the body.
+/// `av1_body` as it is made and the head (`ftyp`, `moov`, `sidx`) is returned with the copy's
+/// size in bytes. The stored copy is the head followed by the body; on `Err` the caller discards
+/// the body (vidcopy only has a `Write`, so it cannot delete what the caller stored).
+///
+/// A copy that saves less than 20% of the source file's bytes is `Err(KeepOriginal)` after it
+/// is written (`keep_check`): the caller discards the body and keeps the original.
 ///
 /// The source has one HEVC video track and any number of audio (`mp4a`), timed metadata
 /// (`mebx`) and time code (`tmcd`) tracks, which isobmff copies byte for byte when it can
@@ -104,7 +108,36 @@ pub fn encode_av1<R: Read + Seek, W: Write>(
     params: &Params,
     limits: &Limits,
     cancel: &AtomicBool,
-) -> Result<Head, Error> {
+) -> Result<Copied, Error> {
+    let (copy, source_bytes) = encode(src, av1_body, params, limits, cancel)?;
+    keep_check(source_bytes, copy.bytes)?;
+    Ok(copy)
+}
+
+/// [`encode_av1`] without the keep check, for the fixture tests.
+///
+/// # Errors
+///
+/// As [`encode_av1`], except `KeepOriginal`.
+#[cfg(feature = "fixtures")]
+pub fn encode_av1_unchecked<R: Read + Seek, W: Write>(
+    src: R,
+    av1_body: W,
+    params: &Params,
+    limits: &Limits,
+    cancel: &AtomicBool,
+) -> Result<Copied, Error> {
+    encode(src, av1_body, params, limits, cancel).map(|(copy, _)| copy)
+}
+
+/// The copy and the source file's length.
+fn encode<R: Read + Seek, W: Write>(
+    src: R,
+    av1_body: W,
+    params: &Params,
+    limits: &Limits,
+    cancel: &AtomicBool,
+) -> Result<(Copied, u64), Error> {
     if params.q > 100 || params.r > 2 {
         return Err(Error::Invalid("params"));
     }
@@ -383,7 +416,10 @@ pub fn encode_av1<R: Read + Seek, W: Write>(
     let spec_cell = OnceCell::new();
     let mut out = Mux {
         writer: None,
-        body: Some(av1_body),
+        body: Some(Counting {
+            inner: av1_body,
+            n: 0,
+        }),
         av1c: &av1c_cell,
         spec: &spec_cell,
         mvhd: &mvhd,
@@ -442,7 +478,13 @@ pub fn encode_av1<R: Read + Seek, W: Write>(
     if frames.outputs != track.sample_count || frames.timeline.next()?.is_some() {
         return Err(OUTPUT_COUNT);
     }
-    out.finish()
+    let (head, body) = out.finish()?;
+    let bytes = u64::try_from(head.len())
+        .ok()
+        .and_then(|h| h.checked_add(body))
+        .ok_or(WRITER)?;
+    let source_bytes = Shared(&cell).seek(SeekFrom::End(0)).map_err(io_err)?;
+    Ok((Copied { head, bytes }, source_bytes))
 }
 
 /// `max_alloc` covers every share, or `LimitExceeded`.
@@ -1390,15 +1432,35 @@ impl<R: Read + Seek, W: Write> Mux<'_, R, W> {
         w.push(self.id, k.sample, k.enc.sample())?;
         Ok(())
     }
+}
 
-    /// The audio left goes in the last fragment, then the head.
-    fn finish(mut self) -> Result<Head, Error> {
+impl<R: Read + Seek, W: Write> Mux<'_, R, Counting<W>> {
+    /// The audio left goes in the last fragment, then the head; with the bytes of the body.
+    fn finish(mut self) -> Result<(Head, u64), Error> {
         if self.writer.is_none() {
             return Err(OUTPUT_COUNT);
         }
         self.audio(None)?;
-        let (head, _) = self.writer.ok_or(OUTPUT_COUNT)?.finish()?;
-        Ok(head)
+        let (head, body) = self.writer.ok_or(OUTPUT_COUNT)?.finish()?;
+        Ok((head, body.n))
+    }
+}
+
+/// The body writer, counting the bytes it takes.
+struct Counting<W> {
+    inner: W,
+    n: u64,
+}
+
+impl<W: Write> Write for Counting<W> {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        let k = self.inner.write(buf)?;
+        self.n = self.n.saturating_add(u64::try_from(k).unwrap_or(u64::MAX));
+        Ok(k)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.inner.flush()
     }
 }
 

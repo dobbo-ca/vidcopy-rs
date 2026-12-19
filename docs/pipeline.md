@@ -2,7 +2,7 @@
 
 The AV1 copy reads the source with isobmff-rs, decodes it with hevc-rs, scales it with
 yuvscale-rs, encodes it with av1-rs and writes a fragmented MP4 with isobmff-rs. The call is
-`encode_av1(src, av1_body, &Params, &Limits, &cancel) -> Result<Head, Error>`. The copy has
+`encode_av1(src, av1_body, &Params, &Limits, &cancel) -> Result<Copied, Error>`. The copy has
 the AV1 video, every AAC (`mp4a`) audio, timed metadata (`mebx`) and time code (`tmcd`) track
 of the source copied sample for sample, the `tref` of every track, the raw
 metadata boxes (`udta`, `meta`, `uuid`) byte for byte, and the video `tapt` scaled. The probe
@@ -22,9 +22,26 @@ tree holds one isobmff copy and a demux fix reaches every crate at once.
 | `Params` | `short_side_cap: Option<u32>`, `full_frame_rate: bool`, `q: u8` (`0..=100`), `r: u32` (`0..=2`) | `Some(1080)`, `false`, 75, 0 |
 | `Limits` | `max_alloc: usize`, `max_threads: usize`, `max_fragments: usize` | 1 GiB, the available parallelism (1 when unknown), 43,200 |
 | `Head` | `Vec<u8>`: the `ftyp`, `moov` and `sidx` of the copy | - |
+| `Copied` | `head: Head`, `bytes: u64`: every byte of the copy, head and body | - |
 
 The stored copy is the head followed by the body the call writes. `Params` has only the fields
 the AV1 copy reads; there is no full-quality option until one is defined.
+
+## Keep the original
+
+A copy that saves less than 20% of the source file's bytes is not worth keeping. After the
+copy is written, `encode_av1` returns `Err(KeepOriginal(Keep { stage: Measured, source_bytes,
+copy_bytes }))` when `5 * copy_bytes > 4 * source_bytes` (exact integers: a copy at exactly 80%
+of the source is kept as a copy). `copy_bytes` is `Copied::bytes`, the head plus the body bytes
+written, counted by a wrapper on the body writer; `source_bytes` is the source's length, from a
+seek to its end after the copy is done.
+
+`keep_check(source_bytes, copy_bytes) -> Result<(), Error>` is the same rule as a pure function
+(no `&Limits`: a pure helper, like `timing::end` and `scale::size`) for a caller that makes
+another copy of the same source (each copy is checked on its own); the pipeline uses it for
+its own copy. `KeepOriginal` is not an `Unsupported` code, and a `Measured` keep is not retried
+automatically: the same source gives the same copy. vidcopy only holds a `Write`, so on `Err` the caller discards the body it
+stored (its file or buffer) and keeps the original.
 
 ## Order of operations
 
@@ -63,7 +80,7 @@ One reader serves every walk; nothing grows with the length of the source.
    timescale, edit lists left out) goes into the fragment being closed, in decode order.
 7. After the decoder flush: the output count must equal the sample count and every kept frame
    must have been written (`Timing("timing: output count")`). The audio left goes into the last
-   fragment, then the writer returns the head.
+   fragment, then the writer returns the head. Last, the keep check (above).
 
 Each sample's duration is the next kept `pts` minus its own; the last one ends at
 `timing::end`. Sample flags are `video_flags(true, true, false)`, `0x0240_0000`: every sample
@@ -152,8 +169,8 @@ isobmff audio box list names it, the video track keeps only its raw boxes).
 ## Errors
 
 Errors carry codes only, never file data. `Error` has `Unsupported(code)`, `Invalid`,
-`LimitExceeded`, `Cancelled`, `Io(kind)` and `Malformed(detail)`. Each crate's error maps as
-follows.
+`LimitExceeded`, `Cancelled`, `Io(kind)`, `Malformed(detail)` and `KeepOriginal(Keep)` (above;
+no crate's error maps to it). Each crate's error maps as follows.
 
 | Crate | Error | vidcopy |
 |---|---|---|

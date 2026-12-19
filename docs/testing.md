@@ -92,6 +92,14 @@ One 4096x2176 10-bit frame of noise, whose chroma makes the encoder split down t
 encodes at av1 `Speed::Default` (above the copy's `Fast`) with 8 threads inside the 160 MiB encode share; its peak heap is at
 least 136 MiB (16x16 blocks give about 123 MiB), so the test has the block records
 that make the peak.
+The keep-original rule (pipeline.md, Keep the original): the structure tests read their copies
+through `encode_av1_unchecked` (a `fixtures`-feature function, hidden from the docs, that skips the
+check), because a small source's all-intra copy can save less than 20%; the `copy()` helper
+also checks that the reported `bytes` equal the head plus the body written. `aac_v1.mov`
+(180,925 B) and `aac_late.mov` (261,546 B) copy to 192,465 B and 280,545 B at `Speed::Fast` and `q` 75, so `encode_av1` gives
+`KeepOriginal` with those counts, and the QuickTime entry, sample and edit checks and the
+macOS job's copies of them come from the unchecked call. `m4a.mov` through `encode_av1` copies, with
+`bytes` equal to the stored length and at most 80% of the source.
 The negative fixtures give their codes, and a `max_alloc` below 768 MiB is `LimitExceeded`
 with nothing written. For `m4.mov` and `m4a.mov` (and the `_full` pair)
 every frame's `base_q_idx` (read from the frame header, which av1 does not expose) must be one
@@ -102,7 +110,7 @@ the test prints `m4a steps: q75=N q60=N q45=N q30=N q15=N lowered=N` (and the sa
 
 The `macos` job (GitHub-hosted `macos-26`, after `pipeline`) reads the QuickTime AAC copies with
 AVFoundation (`tests/macos/check.swift`, built with `swiftc`). The `pipeline` job uploads the AAC
-sources and every kept copy (`VIDCOPY_OUT`) as the artifact `macos-files`. For `m4a_full` (the
+sources and every copy written (`VIDCOPY_OUT`) as the artifact `macos-files`. For `m4a_full` (the
 control, an ISO source), `aac_v1` and `aac_late`, the copy must have one
 audio track with the source's channels at 48 kHz, and `AVAssetReader` decodes source and copy to
 32-bit float PCM (stereo or `MPEG_5_1_D`, each buffer placed by its output time). From the first
@@ -165,6 +173,7 @@ information only: no score fails the job, only a measurement that cannot run.
 | `table` | `src/sei.rs` | dropped types give nothing; 5, 136, 147, 148 as private type 6 bytes; CLL byte for byte; T.35, frame packing and other types are `Sei`; the Dolby Vision T.35 prefix is `DolbyVision`; wrong CLL and MDCV sizes |
 | `persisting_state_and_order` | `src/sei.rs` | MDCV, CLL, private order; a CLL on a dropped picture is carried on the next kept one and its UDU is not; an error leaves the state unchanged |
 | `isobmff_mapping`, `hevc_mapping`, `av1_mapping`, `yuvscale_mapping` | `src/error.rs` | the error tables of [pipeline.md](pipeline.md); every audio sample table isobmff refuses, and a `traf` `sgpd` or `sbgp`, is `SampleTable` |
+| `keep_check_boundaries`, `keep_original_display` | `src/error.rs` | `keep_check`: exactly 80% (80 of 100, 800,000 of 1,000,000) and below it (80 of 101) pass and one byte more is `KeepOriginal(Measured, ..)`; 0 source bytes passes only an empty copy; `u64::MAX` in either place and at exactly 80% of it does not overflow; the Display text is codes and counts |
 | `budget_edge`, `thread_split` | `src/pipeline.rs` | the shares sum to 768 MiB, one byte less is `LimitExceeded`; the decode and encode thread split from 0 to 64 threads |
 | `params_range` | `src/pipeline.rs` | `q` 101 and `r` 3 are `Invalid("params")`; `q` 100 with `r` 2 passes the check |
 | `colr_against_vui` | `src/pipeline.rs` | an `nclx` or `nclc` `colr` equal to the VUI passes, one code off fails; the `nclx` range bit must equal `video_full_range_flag`, `nclc` has none; no `colr` passes |
