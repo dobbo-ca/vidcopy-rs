@@ -697,7 +697,7 @@ fn key_frame_at_every_fragment_start() {
 
 /// The pre-check inputs (pipeline.md, Pre-check) of a copy at cap 360: `video_bytes` is the sum
 /// of the source's video sample sizes, `copy_pixels` the copy's width x height x its sample
-/// count (the kept frames), and `bit_depth` the source's. `pq.mov` keeps every frame; `m4_8s.mov`
+/// count, which is the rate plan's kept frames (`kept`), and `bit_depth` the source's. `pq.mov` keeps every frame; `m4_8s.mov`
 /// read at 50 fps keeps 25 fps.
 #[test]
 fn pre_check_inputs() {
@@ -727,6 +727,8 @@ fn pre_check_inputs() {
         let t = movie.video_track().unwrap();
         let (w, h) = t.entries[0].size.unwrap();
         let frames = t.samples(Cursor::new(&file), &lim, &cancel).count() as u64;
+        // The rate plan's kept frames, counted apart from the pipeline.
+        assert_eq!(frames, kept(&src, &cap360()).len() as u64, "{name}");
         let want = Pre {
             video_bytes,
             copy_pixels: u64::from(w) * u64::from(h) * frames,
