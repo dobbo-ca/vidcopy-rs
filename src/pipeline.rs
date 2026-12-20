@@ -164,7 +164,9 @@ pub fn encode_av1_capped<R: Read + Seek, W: Write>(
 }
 
 /// [`encode_av1_unchecked`] at `speed`, with av1's rate cap at `max_bytes` a second, or with no
-/// rate cap when `max_bytes` is `None`, for the data runs that measure the copy against the cap.
+/// rate cap when `max_bytes` is `None` (then vidcopy's own byte check of the level, `cap.rs`, is
+/// skipped too), for the data runs that measure the copy against the cap. The writer still refuses
+/// a 2 s fragment past its 32 MiB share (`LimitExceeded`): 67 to 130 Mbit/s.
 ///
 /// # Errors
 ///
@@ -184,7 +186,7 @@ pub fn encode_av1_with<R: Read + Seek, W: Write>(
 }
 
 /// The copy and the source file's length. `knobs` (tests and data runs) replaces the level's
-/// rate cap with `max_bytes` (`None`: no cap) and `Speed::Fast` with its speed.
+/// rate cap with `max_bytes` (`None`: no cap and no byte check) and `Speed::Fast` with its speed.
 fn encode<R: Read + Seek, W: Write>(
     src: R,
     av1_body: W,
@@ -354,6 +356,9 @@ fn encode<R: Read + Seek, W: Write>(
     let seq_level_idx = av1::choose_level(size.0, size.1, &timing, None, &av1_limits)?;
     let level = cap::Level::av1(seq_level_idx)?;
     let bytecap = ByteCap::new(level, size.0, size.1, ts)?;
+    // A data run with no rate cap (`knobs` max_bytes `None`) skips `ByteCap` too: its byte check
+    // and its two timing checks (av1 refuses the same timing as `InvalidInput`).
+    let bytecap = (!matches!(knobs, Some((None, _)))).then_some(bytecap);
 
     // Edits: AV1 has no reorder, so delta is 0 (design 7.3). The probe refused a rate other than 1.
     let edits = copy_edits(&track.edits, 0, i128::from(p0), p_end, ts, movie.timescale)?;
@@ -1251,7 +1256,8 @@ struct Frames<'a, R> {
     scale_limits: yuvscale::Limits,
     dst8: Vec<u8>,
     out16: Vec<u16>,
-    cap: ByteCap,
+    /// `None` only in a data run with no rate cap.
+    cap: Option<ByteCap>,
     enc: av1::VideoEncoder,
     av1_limits: av1::Limits,
     p0: i64,
@@ -1350,7 +1356,9 @@ impl<R: Read + Seek> Frames<'_, R> {
             sample_bytes,
             frame_obu_bytes: sample_bytes.saturating_sub(seq),
         };
-        self.cap.check(pts, delta, size)?;
+        if let Some(cap) = &mut self.cap {
+            cap.check(pts, delta, size)?;
+        }
         // A key frame (`refresh_frame_flags` 0xFF, AV1 5.9.2) is a sync sample that depends on
         // none; an inter frame depends on earlier ones. Every frame refreshes at least one
         // reference slot, so each may be depended on (`sample_is_depended_on` 1).

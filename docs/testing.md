@@ -103,7 +103,9 @@ bytes the copy reads shows less than half the source read (a whole copy reads ev
 `encode_av1_with` (a `fixtures`-feature function, hidden from the docs, that sets the speed and
 the rate cap, or no rate cap, for data runs) at `Speed::Fast` with no cap gives the same copy of
 `m4_8s.mov` as `encode_av1_unchecked`, and with a cap of 1,000 bytes a second is
-`Unsupported(RateCap)`.
+`Unsupported(RateCap)`. With no cap it also skips the byte check of `cap.rs`, so a copy over the
+level's bitrate runs to the end, up to the writer's 32 MiB share for one 2 s fragment (67 to 130
+Mbit/s, then `LimitExceeded`). No fixture is over the level's bitrate, so no test covers that part.
 Four 2184x1080 10-bit frames of noise (about the largest default copy), each shifted one chroma
 sample from the last, encode through av1's `VideoEncoder` (`Speed::Fast`, `q` 75, 8 threads,
 key interval 60, without the copy's rate cap): a key frame, two inter frames and a key frame
