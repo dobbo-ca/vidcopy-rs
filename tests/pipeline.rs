@@ -697,8 +697,8 @@ fn key_frame_at_every_fragment_start() {
 
 /// The pre-check inputs (pipeline.md, Pre-check) of a copy at cap 360: `video_bytes` is the sum
 /// of the source's video sample sizes, `copy_pixels` the copy's width x height x its sample
-/// count, which is the rate plan's kept frames (`kept`), and `bit_depth` the source's. `pq.mov` keeps every frame; `m4_8s.mov`
-/// read at 50 fps keeps 25 fps.
+/// count, which is the rate plan's kept frames (`kept`), and `bit_depth` the source's. `pq.mov`
+/// keeps every frame; `m4_8s.mov` read at 50 fps keeps 25 fps.
 #[test]
 fn pre_check_inputs() {
     let _g = serial();
@@ -1782,7 +1782,8 @@ fn keep_original_under_20_percent() {
         let want = Keep {
             stage: KeepStage::Measured,
             source_bytes: src.len() as u64,
-            copy_bytes: c.bytes,
+            // The stored length, measured apart from the pipeline's count (`copy` checks both).
+            copy_bytes: copy(&src, &cap360()).unwrap().len() as u64,
             pre: Some(c.pre),
         };
         let keep = 5 * want.copy_bytes > 4 * want.source_bytes;

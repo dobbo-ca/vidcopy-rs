@@ -111,6 +111,10 @@ More fixture checks follow. A 147 prefix SEI added to the second sample of `unsp
 that picture a key frame, and every frame from it on carries the private metadata.
 `m4_8s.mov` retimed to 50 fps (kept at 25) has 240 frames in 5 fragments, a key frame exactly
 every 50 frames. `unspec.mov` cut to its first sample copies to one key frame at level 2.0.
+The pre-check inputs (pipeline.md, Pre-check; `pre_check_inputs`): for `pq.mov` (10-bit, every
+frame kept) and `m4_8s.mov` retimed to 50 fps (8-bit, kept at 25), `Copied::pre` has the sum of
+the source's video sample sizes, the copy's width x height x its sample count, and the source's
+bit depth; the sample count equals the rate plan's kept frames, counted apart from the pipeline.
 The keep-original rule (pipeline.md, Keep the original): the structure tests read their copies
 through `encode_av1_unchecked` (a `fixtures`-feature function, hidden from the docs, that skips the
 check), because a small source's copy can save less than 20%; the `copy()` helper

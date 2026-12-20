@@ -282,7 +282,9 @@ fn encode<R: Read + Seek, W: Write>(
                 first = Some(p);
             }
             max_sample = max_sample.max(s.range.length);
-            video_bytes = video_bytes.checked_add(s.range.length).ok_or(SAMPLE_BYTES)?;
+            video_bytes = video_bytes
+                .checked_add(s.range.length)
+                .ok_or(SAMPLE_BYTES)?;
             Ok((i128::from(s.dts), i64::from(s.cto), s.duration))
         });
         match r {
@@ -324,7 +326,7 @@ fn encode<R: Read + Seek, W: Write>(
         copy_pixels: u64::from(size.0)
             .checked_mul(u64::from(size.1))
             .and_then(|p| p.checked_mul(kept))
-            .ok_or(SAMPLE_BYTES)?,
+            .ok_or(Error::Malformed("copy pixels"))?,
         bit_depth: info.bit_depth_luma,
     };
     let seq_level_idx = av1::choose_level(size.0, size.1, &timing, None, &av1_limits)?;

@@ -24,7 +24,7 @@ av1-rs release; the rev pin holds it.
 | `Params` | `short_side_cap: Option<u32>`, `full_frame_rate: bool`, `q: u8` (`0..=100`), `r: u32` (`0..=2`) | `Some(1080)`, `false`, 75, 0 |
 | `Limits` | `max_alloc: usize`, `max_threads: usize`, `max_fragments: usize` | 1 GiB, the available parallelism (1 when unknown), 43,200 |
 | `Head` | `Vec<u8>`: the `ftyp`, `moov` and `sidx` of the copy | - |
-| `Copied` | `head: Head`, `bytes: u64`: every byte of the copy, head and body | - |
+| `Copied` | `head: Head`, `bytes: u64`: every byte of the copy, head and body; `pre: Pre`: the pre-check inputs (Pre-check, below) | - |
 
 The stored copy is the head followed by the body the call writes. `Params` has only the fields
 the AV1 copy reads; there is no full-quality option until one is defined.
