@@ -38,10 +38,11 @@ pub use error::{Error, Keep, KeepStage, Pre, Unsupported, keep_check};
 pub use pipeline::encode_av1;
 
 // The copy without the keep check, for the fixture tests that read a copy the check would
-// refuse, and the copy with a given rate cap, for the RateCap test. Not part of the API.
+// refuse, the copy with a given rate cap, for the RateCap test, and the copy at a given speed
+// with a given rate cap or none, for data runs. Not part of the API.
 #[cfg(feature = "fixtures")]
 #[doc(hidden)]
-pub use pipeline::{encode_av1_capped, encode_av1_unchecked};
+pub use pipeline::{encode_av1_capped, encode_av1_unchecked, encode_av1_with};
 
 /// What the copy is. Only the fields the AV1 copy reads; there is no full-quality option yet.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
