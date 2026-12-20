@@ -3,8 +3,8 @@
 #
 # CI only: the `fixtures` stage of .github/ci/Dockerfile runs it as `sh make.sh OUT_DIR` on a
 # Debian 12.0 image whose apt source is the snapshot of 2023-06-12, which pins the tools:
-# ffmpeg 7:5.1.3-1 (FFmpeg 5.1.3) and libx265-199 3.5-2+b1 (x265 3.5). Nothing is downloaded
-# besides those packages.
+# ffmpeg 7:5.1.3-1 (FFmpeg 5.1.3) and libx265-199 3.5-2+b1 (x265 3.5). Besides those packages
+# only dovi_tool 2.3.4 is downloaded (the GitHub release, musl build, checked by SHA-256).
 #
 # Deterministic output: x265 without a thread pool and with one frame thread, bit-exact muxing.
 # The first fixtures are MOV with no metadata; m4_full.mp4 and m4a_full.mp4 are MP4, with the
@@ -212,11 +212,108 @@ ff -f lavfi -i testsrc2=size=320x180:rate=30 -frames:v 30 -pix_fmt yuv420p \
 	-c:v libx265 -preset fast $ffbt709 -x265-params "$one:$bt709:keyint=1:bframes=0" \
 	-timecode 01:00:00:00 $mux tc.mov
 
+# Dolby Vision 8.4 (HLG base layer, RPU only): 256x144 at 24, 48 frames, 10-bit HLG BT.2020
+# (codes 9, 18, 9), closed GOP of 24, no B-frames (decode order is display order, so the copy from
+# raw HEVC needs no composition offsets), written as raw HEVC. dovi_tool makes one RPU
+# a frame from the 8.4 generator config below (dobbo-ca/dovi-rs .github/ci/fixtures/p84.json,
+# Apache-2.0: L5 offsets 0 0 40 40, L6 max 1000 and min 0.0001 cd/m2, MaxCLL 1000 MaxFALL 400,
+# four shots at 0, 12, 30 and 40, two frame edits) and `inject-rpu` puts it after each frame, with an access unit
+# delimiter before each. ffmpeg 5.1.3 writes a dvcC/dvvC only from the input stream's DOVI side
+# data, which no encoder or raw demuxer sets, so the stream is muxed twice, as hdr_boxes.mov: to MOV,
+# then with a top-level dvvC appended after the moov (the MOV demuxer reads it into that side data
+# wherever it is), a stream copy to MP4 with `-strict unofficial`, the only mode in which the muxer
+# writes it, into the sample entry after the hvcC. dvvC: version 1.0, profile 8, level 1 (256x144
+# at 60 is 2,211,840 pixels a second, under level 1's 22,118,400), RPU 1, EL 0, BL 1, then the
+# compatibility id in the high nibble of the next byte, the rest zero.
+cat >p84.json <<'EOF'
+{"cm_version":"V40","profile":"8.4","length":48,"level5":{"active_area_left_offset":0,"active_area_right_offset":0,"active_area_top_offset":40,"active_area_bottom_offset":40},"level6":{"max_display_mastering_luminance":1000,"min_display_mastering_luminance":1,"max_content_light_level":1000,"max_frame_average_light_level":400},
+"default_metadata_blocks":[
+{"Level2":{"target_max_pq":3079,"trim_slope":2048,"trim_offset":2048,"trim_power":2048,"trim_chroma_weight":2048,"trim_saturation_gain":2048,"ms_weight":2048}},
+{"Level8":{"length":25,"target_display_index":1,"trim_slope":2048,"trim_offset":2048,"trim_power":2048,"trim_chroma_weight":2048,"trim_saturation_gain":2048,"ms_weight":2048,"target_mid_contrast":2048,"clip_trim":2048,"saturation_vector_field0":128,"saturation_vector_field1":128,"saturation_vector_field2":128,"saturation_vector_field3":128,"saturation_vector_field4":128,"saturation_vector_field5":128,"hue_vector_field0":128,"hue_vector_field1":128,"hue_vector_field2":128,"hue_vector_field3":128,"hue_vector_field4":128,"hue_vector_field5":128}},
+{"Level8":{"length":13,"target_display_index":2,"trim_slope":2000,"trim_offset":2100,"trim_power":2048,"trim_chroma_weight":2048,"trim_saturation_gain":2048,"ms_weight":2048,"target_mid_contrast":2048,"clip_trim":2048}},
+{"Level9":{"length":1,"source_primary_index":0}},
+{"Level11":{"content_type":4,"whitepoint":0,"reference_mode_flag":true}}
+],"shots":[
+{"start":0,"duration":12,"metadata_blocks":[{"Level1":{"min_pq":2,"max_pq":2938,"avg_pq":1456}},{"Level2":{"target_max_pq":2851,"trim_slope":2048,"trim_offset":2048,"trim_power":1800,"trim_chroma_weight":2048,"trim_saturation_gain":2048,"ms_weight":2048}}]},
+{"start":12,"duration":18,"metadata_blocks":[{"Level1":{"min_pq":0,"max_pq":3079,"avg_pq":1229}},{"Level8":{"length":25,"target_display_index":1,"trim_slope":2100,"trim_offset":2000,"trim_power":2048,"trim_chroma_weight":2048,"trim_saturation_gain":2048,"ms_weight":2048,"target_mid_contrast":2048,"clip_trim":2048,"saturation_vector_field0":128,"saturation_vector_field1":128,"saturation_vector_field2":128,"saturation_vector_field3":128,"saturation_vector_field4":128,"saturation_vector_field5":128,"hue_vector_field0":128,"hue_vector_field1":128,"hue_vector_field2":128,"hue_vector_field3":128,"hue_vector_field4":128,"hue_vector_field5":128}}],"frame_edits":[{"edit_offset":5,"metadata_blocks":[{"Level1":{"min_pq":4,"max_pq":2700,"avg_pq":1300}}]},{"edit_offset":11,"metadata_blocks":[{"Level2":{"target_max_pq":3079,"trim_slope":1900,"trim_offset":2048,"trim_power":2048,"trim_chroma_weight":2048,"trim_saturation_gain":2200,"ms_weight":2048}}]}]},
+{"start":30,"duration":10,"metadata_blocks":[{"Level1":{"min_pq":10,"max_pq":2400,"avg_pq":1250}}]},
+{"start":40,"duration":8,"metadata_blocks":[{"Level1":{"min_pq":1,"max_pq":3079,"avg_pq":1500}},{"Level2":{"target_max_pq":2851,"trim_slope":2048,"trim_offset":2048,"trim_power":2048,"trim_chroma_weight":2048,"trim_saturation_gain":2048,"ms_weight":2048}}]}
+]}
+EOF
+dovi_tool generate -j p84.json -o p84.bin
+hlg=colorprim=bt2020:transfer=arib-std-b67:colormatrix=bt2020nc:range=limited
+ffhlg="-color_primaries bt2020 -color_trc arib-std-b67 -colorspace bt2020nc -color_range tv"
+# dv_hevc OUT RATE PIX_FMT: the base layer at RATE and PIX_FMT with the RPUs injected.
+dv_hevc() {
+	ff -f lavfi -i testsrc2=size=256x144:rate="$2" -frames:v 48 -pix_fmt "$3" \
+		-c:v libx265 -preset fast $ffhlg \
+		-x265-params "$one:$hlg:keyint=24:min-keyint=24:open-gop=0:scenecut=0:bframes=0" \
+		-flags:v +bitexact -f hevc dv_bl.hevc
+	dovi_tool inject-rpu -i dv_bl.hevc --rpu-in p84.bin -o "$1"
+	rm dv_bl.hevc
+}
+# dv_mp4 IN RATE TAG DVVC OUT: IN (raw HEVC at RATE) as MP4 with a TAG entry and a dvvC whose
+# bytes 2 to 4 are DVVC (printf octal).
+dv_mp4() {
+	ff -framerate "$2" -f hevc -i "$1" -c:v copy \
+		-fflags +bitexact -flags:v +bitexact -map_metadata -1 -tag:v "$3" -f mov dv_es.mov
+	{
+		cat dv_es.mov
+		printf '\000\000\000\040dvvC\001\000'
+		printf "$4"
+		printf '\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000'
+	} >dv_in.mov
+	ff -i dv_in.mov -map 0:v -c:v copy -fflags +bitexact -flags:v +bitexact -map_metadata -1 \
+		-tag:v "$3" -strict unofficial -f mp4 "$5"
+	rm dv_es.mov dv_in.mov
+}
+# dv_check FILE TAG COMPAT: the video entry is TAG with a dvvC of version 1.0, profile 8, level 1,
+# RPU and BL present, no EL, compatibility id COMPAT.
+dv_check() {
+	grep -q dvvC "$1" || { echo "error: $1 has no dvvC" >&2; exit 1; }
+	ffprobe -v error -select_streams v:0 -show_streams "$1" >dv_probe.txt
+	for kv in "codec_tag_string=$2" dv_version_major=1 dv_version_minor=0 dv_profile=8 \
+		dv_level=1 rpu_present_flag=1 el_present_flag=0 bl_present_flag=1 \
+		"dv_bl_signal_compatibility_id=$3"; do
+		grep -qx "$kv" dv_probe.txt || { cat dv_probe.txt >&2; echo "error: $1 has no $kv" >&2; exit 1; }
+	done
+	rm dv_probe.txt
+}
+dv84='\020\015\100'
+dv81='\020\015\020'
+dv_hevc dv84.hevc 24 yuv420p10le
+# dv84.mp4: the 8.4 source, hvc1 + hvcC + dvvC 8.4.
+dv_mp4 dv84.hevc 24 hvc1 "$dv84" dv84.mp4
+dv_check dv84.mp4 hvc1 4
+# dv84_60.mp4: the same recipe at 60 (0.8 s), decimated by the copy.
+dv_hevc dv84_60.hevc 60 yuv420p10le
+dv_mp4 dv84_60.hevc 60 hvc1 "$dv84" dv84_60.mp4
+dv_check dv84_60.mp4 hvc1 4
+rm dv84_60.hevc
+# Refused, a file each: the dv84.mp4 stream with a dvvC of 8.1 (compatibility id 1); the same in
+# a hev1 entry; the same with a NAL unit of type 63 (header 7E 01, an enhancement layer's type)
+# after the last frame's RPU, so in the last sample; and an 8-bit HLG base layer (Main) with the
+# same RPUs and a dvvC 8.4.
+dv_mp4 dv84.hevc 24 hvc1 "$dv81" dv81.mp4
+dv_check dv81.mp4 hvc1 1
+dv_mp4 dv84.hevc 24 hev1 "$dv84" dv84_hev1.mp4
+dv_check dv84_hev1.mp4 hev1 4
+{
+	cat dv84.hevc
+	printf '\000\000\001\176\001\200'
+} >dv84_nal63.hevc
+dv_mp4 dv84_nal63.hevc 24 hvc1 "$dv84" dv84_nal63.mp4
+dv_check dv84_nal63.mp4 hvc1 4
+dv_hevc dv84_8bit.hevc 24 yuv420p
+dv_mp4 dv84_8bit.hevc 24 hvc1 "$dv84" dv84_8bit.mp4
+dv_check dv84_8bit.mp4 hvc1 4
+rm p84.json p84.bin dv84.hevc dv84_nal63.hevc dv84_8bit.hevc
+
 files="m4.mov m4a.mov hdr.mov pq.mov unspec.mov two_video.mov audio.mov"
 files="$files m4_full.mp4 m4a_full.mp4 m4_8s.mov tapt.mov hdr_boxes.mov"
 files="$files bt601_625.mov bt601_525.mov pq_sei.mov pq_boxes.mov pq_boxes_differ.mov"
 files="$files pq_mdcv_differ.mov aac_v1.mov aac6_v1.mov aac_late.mov raw_v1.mov raw6_v1.mov"
-files="$files tc.mov"
+files="$files tc.mov dv84.mp4 dv84_60.mp4 dv81.mp4 dv84_hev1.mp4 dv84_nal63.mp4 dv84_8bit.mp4"
 echo "fixture SHA-256 (tests/fixtures/SHA256SUMS):"
 # shellcheck disable=SC2086
 sha256sum $files
