@@ -93,6 +93,8 @@ Suffix picture hash SEIs added to `unspec.mov` (`hash_*`, `hashes_*`, `two_hash_
 without the defect copies: two CRC values on one picture, a CRC before the first slice or after an
 end of sequence, a CRC of 5 or 2 bytes, `hash_type` 3, and a CRC one byte past the 1 MiB of kept
 messages. Hashes of all three types with a repeat, and a hash in the `hvcC`, copy.
+The `unspec.mov` video entry with 4 zero bytes after its last child (Apple's QuickTime
+terminator) copies; with `00 00 00 01`, or 1, 3, 5 or 7 zero bytes, it is `SampleEntryBox`.
 Cancel set when the copy seeks to the third video sample of `m4_full.mp4` is `Cancelled`. The peak heap of the `m4.mov` and `m4_8s.mov`
 copies (body to a buffer reserved up front) is within 10%, and the 8 s copy has 4 fragments.
 A copy of `m4_8s.mov` through `encode_av1_capped` (a `fixtures`-feature function, hidden from

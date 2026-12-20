@@ -248,6 +248,7 @@ fn encode<R: Read + Seek, W: Write>(
     let entry = track.entries.first().ok_or(CODEC)?;
     let kids = isobmff::children(sh, entry.range, &demux, cancel)?;
     check_entry(entry, &kids)?;
+    check_tail(&cell, entry, &kids)?;
     let config = entry
         .config()
         .filter(|p| &p.kind.0 == b"hvcC")
@@ -816,6 +817,31 @@ fn check_entry(
         return Err(ENTRY);
     }
     Ok(())
+}
+
+/// The bytes of the entry after its last child: none, or the optional terminator of Apple's
+/// QuickTime File Format (Video sample description), exactly 4 zero bytes. isobmff-rs skips any
+/// tail under 8 bytes; every other tail is a malformed entry (`SampleEntryBox`), as the gate
+/// rules. An entry without children has no `hvcC` and is refused later (`Codec`).
+fn check_tail<R: Read + Seek>(
+    r: &RefCell<R>,
+    entry: &isobmff::SampleEntry,
+    kids: &[(isobmff::FourCc, Extent)],
+) -> Result<(), Error> {
+    let Some(&(_, last)) = kids.last() else {
+        return Ok(());
+    };
+    let from = last.end().ok_or(ENTRY)?;
+    let to = entry.range.end().ok_or(ENTRY)?;
+    let four = Extent {
+        offset: from,
+        length: 4,
+    };
+    match to.checked_sub(from) {
+        Some(0) => Ok(()),
+        Some(4) if read_box(r, four)? == [0; 4] => Ok(()),
+        _ => Err(ENTRY),
+    }
 }
 
 /// 4:2:0 at 8 or 10 bits, luma and chroma alike.
