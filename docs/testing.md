@@ -64,10 +64,12 @@ the stream's side data wherever they are), then a stream copy, which writes them
 The Dolby Vision fixtures use the same method for `dvvC`: dovi_tool's output (raw HEVC) is muxed
 to MOV, a top-level 32-byte `dvvC` is appended (version 1.0, profile 8, level 1, RPU and BL
 flags set, the compatibility id in the next byte's high nibble, the rest zero), and a stream copy
-to MP4 with `-strict unofficial` (the only mode in which ffmpeg 5.1.3 writes `dvcC`/`dvvC`) puts
-it in the entry after the `hvcC`. The script checks each of them: the file contains `dvvC`, and
-ffprobe shows the expected entry type (`hvc1` or `hev1`) and the configuration record (1.0,
-profile 8, level 1, RPU 1, EL 0, BL 1, compatibility id 4, or 1 for `dv81.mp4`). The raw stream
+to MP4 with `-strict unofficial` (ffmpeg 5.1.3 writes `dvcC`/`dvvC` only in MP4 mode at
+`unofficial` or below) puts it in the entry after the `hvcC`. The script checks each of them: the
+file contains `dvvC`, and ffprobe shows the expected entry type (`hvc1` or `hev1`) and the
+configuration record (1.0, profile 8, level 1, RPU 1, EL 0, BL 1, compatibility id 4, or 1 for
+`dv81.mp4`). It also checks that `dv84_nal63.mp4` holds the length-prefixed NAL 63 unit and that
+`dv84_8bit.mp4` is Main with `yuv420p`. The raw stream
 keeps x265's repeated VPS, SPS and PPS before each IDR in the samples, as well as in the `hvcC`.
 This is a known departure from `hvc1`, which keeps parameter sets out of the samples.
 

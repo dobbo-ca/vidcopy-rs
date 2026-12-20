@@ -217,14 +217,15 @@ ff -f lavfi -i testsrc2=size=320x180:rate=30 -frames:v 30 -pix_fmt yuv420p \
 # raw HEVC needs no composition offsets), written as raw HEVC. dovi_tool makes one RPU
 # a frame from the 8.4 generator config below (dobbo-ca/dovi-rs .github/ci/fixtures/p84.json,
 # Apache-2.0: L5 offsets 0 0 40 40, L6 max 1000 and min 0.0001 cd/m2, MaxCLL 1000 MaxFALL 400,
-# four shots at 0, 12, 30 and 40, two frame edits) and `inject-rpu` puts it after each frame, with an access unit
-# delimiter before each. ffmpeg 5.1.3 writes a dvcC/dvvC only from the input stream's DOVI side
-# data, which no encoder or raw demuxer sets, so the stream is muxed twice, as hdr_boxes.mov: to MOV,
-# then with a top-level dvvC appended after the moov (the MOV demuxer reads it into that side data
-# wherever it is), a stream copy to MP4 with `-strict unofficial`, the only mode in which the muxer
-# writes it, into the sample entry after the hvcC. dvvC: version 1.0, profile 8, level 1 (256x144
-# at 60 is 2,211,840 pixels a second, under level 1's 22,118,400), RPU 1, EL 0, BL 1, then the
-# compatibility id in the high nibble of the next byte, the rest zero.
+# four shots at 0, 12, 30 and 40, two frame edits) and `inject-rpu` puts it after each frame,
+# with an access unit delimiter before each. ffmpeg 5.1.3 writes a dvcC/dvvC only from the input
+# stream's DOVI side data, which no encoder or raw demuxer sets, so the stream is muxed twice, as
+# hdr_boxes.mov: to MOV, then with a top-level dvvC appended after the moov (the MOV demuxer reads
+# it into that side data wherever it is), a stream copy to MP4 with `-strict unofficial` (the
+# muxer writes it only in MP4 mode at `unofficial` or below), into the sample entry after the hvcC.
+# dvvC: version 1.0, profile 8, level 1 (256x144 at 60 is 2,211,840 pixels a second, under level
+# 1's 22,118,400), RPU 1, EL 0, BL 1, then the compatibility id in the high nibble of the next
+# byte, the rest zero.
 cat >p84.json <<'EOF'
 {"cm_version":"V40","profile":"8.4","length":48,"level5":{"active_area_left_offset":0,"active_area_right_offset":0,"active_area_top_offset":40,"active_area_bottom_offset":40},"level6":{"max_display_mastering_luminance":1000,"min_display_mastering_luminance":1,"max_content_light_level":1000,"max_frame_average_light_level":400},
 "default_metadata_blocks":[
@@ -285,7 +286,7 @@ dv_hevc dv84.hevc 24 yuv420p10le
 # dv84.mp4: the 8.4 source, hvc1 + hvcC + dvvC 8.4.
 dv_mp4 dv84.hevc 24 hvc1 "$dv84" dv84.mp4
 dv_check dv84.mp4 hvc1 4
-# dv84_60.mp4: the same recipe at 60 (0.8 s), decimated by the copy.
+# dv84_60.mp4: the same recipe at 60 (0.8 s), for vidcopy's copy to decimate.
 dv_hevc dv84_60.hevc 60 yuv420p10le
 dv_mp4 dv84_60.hevc 60 hvc1 "$dv84" dv84_60.mp4
 dv_check dv84_60.mp4 hvc1 4
@@ -304,9 +305,17 @@ dv_check dv84_hev1.mp4 hev1 4
 } >dv84_nal63.hevc
 dv_mp4 dv84_nal63.hevc 24 hvc1 "$dv84" dv84_nal63.mp4
 dv_check dv84_nal63.mp4 hvc1 4
+# The NAL 63 unit, length-prefixed, is in the file.
+LC_ALL=C grep -qaP '\x00\x00\x00\x03\x7e\x01\x80' dv84_nal63.mp4 ||
+	{ echo "error: dv84_nal63.mp4 has no NAL 63" >&2; exit 1; }
 dv_hevc dv84_8bit.hevc 24 yuv420p
 dv_mp4 dv84_8bit.hevc 24 hvc1 "$dv84" dv84_8bit.mp4
 dv_check dv84_8bit.mp4 hvc1 4
+# The base layer is 8-bit Main.
+for kv in profile=Main pix_fmt=yuv420p; do
+	ffprobe -v error -select_streams v:0 -show_entries stream=profile,pix_fmt -of default=nw=1 \
+		dv84_8bit.mp4 | grep -qx "$kv" || { echo "error: dv84_8bit.mp4 has no $kv" >&2; exit 1; }
+done
 rm p84.json p84.bin dv84.hevc dv84_nal63.hevc dv84_8bit.hevc
 
 files="m4.mov m4a.mov hdr.mov pq.mov unspec.mov two_video.mov audio.mov"
