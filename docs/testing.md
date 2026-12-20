@@ -18,7 +18,12 @@ ffmpeg's AAC encoder, from Debian 12 packages at a pinned snapshot (`ffmpeg` 7:5
 thread, the muxers are bit-exact, and the AAC fixtures run with `-cpuflags 0` (ffmpeg's C code
 on every CPU, since the AAC encoder is floating point), so the bytes are reproducible. The one
 CPU dependence left is glibc libm's FMA or non-FMA `powf`/`exp2f`/`log2f`, picked at run time:
-every GitHub-hosted x86-64 runner has FMA, so CI runs one variant. Nothing is downloaded.
+every GitHub-hosted x86-64 runner has FMA, so CI runs one variant. The Dolby Vision fixtures also
+use dovi_tool 2.3.4 (MIT; the GitHub release `dovi_tool-2.3.4-<arch>-unknown-linux-musl.tar.gz`,
+SHA-256 `1844258e13c26607b32224bf1fa82b595d3b35949f5467405fda560daad32b3f` for x86_64 and
+`b4f22a7db56954efe4ed8d02276d0f991799e84602f3584711be6c9df950cb15` for aarch64; the `dovi-tool`
+stage), the only download. vidgate-rs runs the same `make.sh` against the same `SHA256SUMS`, so
+its fixture stage needs these exact versions too: the Debian packages above and dovi_tool 2.3.4.
 
 | File | What | Expected |
 |---|---|---|
@@ -45,11 +50,28 @@ every GitHub-hosted x86-64 runner has FMA, so CI runs one variant. Nothing is do
 | `pq_boxes.mov` | `pq_sei.mov` with the same values in the entry's `mdcv` and `clli` | the same; the copy's `mdcv` and `clli` equal the source's |
 | `pq_mdcv_differ.mov` | `pq_sei.mov` with an `mdcv` whose minimum luminance is 51 (SEI: 50) and an equal `clli` | `Colour` |
 | `pq_boxes_differ.mov` | `pq_sei.mov` with a `clli` whose MaxFALL is 401 (SEI: 400) | `Colour` |
+| `dv84.mp4` | Dolby Vision 8.4: 256x144 at 24, 48 frames, 10-bit HLG BT.2020 (codes 9, 18, 9), closed GOP of 24, no B-frames, one RPU (NAL 62) per frame from dovi_tool `generate` (dovi-rs `p84.json`: L5 0/0/40/40, L6, four shots of L1, L2 and L8 and two frame edits) and `inject-rpu`; MP4 with an `hvc1` entry, `hvcC` and `dvvC` 8.4 (below) | no Rust test yet |
+| `dv84_60.mp4` | the same at 60 (0.8 s) | no Rust test yet (a decimated copy) |
+| `dv81.mp4` | `dv84.mp4`'s stream with a `dvvC` of 8.1 (compatibility id 1) | no Rust test yet (refused) |
+| `dv84_hev1.mp4` | `dv84.mp4` in a `hev1` entry | no Rust test yet (refused) |
+| `dv84_nal63.mp4` | `dv84.mp4` with a NAL unit of type 63 (`7E 01 80`) in the last sample | no Rust test yet (refused) |
+| `dv84_8bit.mp4` | `dv84.mp4`'s recipe with an 8-bit (Main) base layer, same RPUs and `dvvC` 8.4 | no Rust test yet (refused) |
 
 ffmpeg 5.1.3's MOV muxer writes `mdcv` and `clli` only from the input stream's side data, and
 no encoder sets it. So `hdr_boxes.mov` and the `pq_boxes` files are muxed twice: the x265 output with a top-level `mdcv`
 and `clli` appended after its `moov` (printed by the script; ffmpeg's MOV demuxer reads them into
 the stream's side data wherever they are), then a stream copy, which writes them into the entry.
+The Dolby Vision fixtures use the same method for `dvvC`: dovi_tool's output (raw HEVC) is muxed
+to MOV, a top-level 32-byte `dvvC` is appended (version 1.0, profile 8, level 1, RPU and BL
+flags set, the compatibility id in the next byte's high nibble, the rest zero), and a stream copy
+to MP4 with `-strict unofficial` (ffmpeg 5.1.3 writes `dvcC`/`dvvC` only in MP4 mode at
+`unofficial` or below) puts it in the entry after the `hvcC`. The script checks each of them: the
+file contains `dvvC`, and ffprobe shows the expected entry type (`hvc1` or `hev1`) and the
+configuration record (1.0, profile 8, level 1, RPU 1, EL 0, BL 1, compatibility id 4, or 1 for
+`dv81.mp4`). It also checks that `dv84_nal63.mp4` holds the length-prefixed NAL 63 unit and that
+`dv84_8bit.mp4` is Main with `yuv420p`. The raw stream
+keeps x265's repeated VPS, SPS and PPS before each IDR in the samples, as well as in the `hvcC`.
+This is a known departure from `hvc1`, which keeps parameter sets out of the samples.
 
 The script prints the SHA-256 of every file and checks them against `tests/fixtures/SHA256SUMS`.
 A mismatch fails the job. A file with no entry fails it too, with the computed sums printed: when

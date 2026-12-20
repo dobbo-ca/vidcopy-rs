@@ -24,8 +24,28 @@ RUN --mount=type=cache,id=vidcopy-target,sharing=locked,target=/src/target \
 RUN --mount=type=cache,id=vidcopy-target,sharing=locked,target=/src/target \
     find src tests -type f -exec touch {} + && cargo test --locked
 
+# dovi_tool 2.3.4 (MIT, tag commit 614c816b6446) from the GitHub release, the static musl build
+# for the build architecture, checked by SHA-256. CI only: it makes the Dolby Vision fixtures and is
+# never linked into the crate. The binary is found by name, at the tarball root or in a directory.
+FROM rust:1.99.1-bookworm AS dovi-tool
+ARG TARGETARCH
+RUN set -eu; \
+    case "$TARGETARCH" in \
+      amd64) arch=x86_64; sha=1844258e13c26607b32224bf1fa82b595d3b35949f5467405fda560daad32b3f ;; \
+      arm64) arch=aarch64; sha=b4f22a7db56954efe4ed8d02276d0f991799e84602f3584711be6c9df950cb15 ;; \
+      *) echo "unsupported architecture: $TARGETARCH" >&2; exit 1 ;; \
+    esac; \
+    name="dovi_tool-2.3.4-$arch-unknown-linux-musl.tar.gz"; \
+    curl -fsSL -o "/tmp/$name" "https://github.com/quietvoid/dovi_tool/releases/download/2.3.4/$name"; \
+    echo "$sha  /tmp/$name" | sha256sum -c -; \
+    mkdir /tmp/dt && tar -xzf "/tmp/$name" -C /tmp/dt; \
+    bin=$(find /tmp/dt -type f -name dovi_tool | head -n 1); \
+    [ -n "$bin" ]; \
+    install -m 0755 "$bin" /usr/local/bin/dovi_tool; \
+    dovi_tool --version
+
 # The fixture tools, pinned: the Debian 12.0 image with apt on the snapshot of the 12.0 release,
-# so these package versions never move (tests/fixtures/make.sh).
+# so these package versions never move, and dovi_tool 2.3.4 (tests/fixtures/make.sh).
 FROM debian:12.0-slim AS fixture-tools
 RUN rm -f /etc/apt/sources.list.d/debian.sources \
     && echo 'deb [check-valid-until=no] http://snapshot.debian.org/archive/debian/20230612T000000Z bookworm main' \
@@ -33,6 +53,7 @@ RUN rm -f /etc/apt/sources.list.d/debian.sources \
     && apt-get update \
     && apt-get install -y --no-install-recommends ffmpeg=7:5.1.3-1 libx265-199=3.5-2+b1 \
     && rm -rf /var/lib/apt/lists/*
+COPY --from=dovi-tool /usr/local/bin/dovi_tool /usr/local/bin/dovi_tool
 
 # The synthetic fixtures, made and checked against tests/fixtures/SHA256SUMS.
 FROM fixture-tools AS fixtures
