@@ -406,6 +406,7 @@ fn encode<R: Read + Seek, W: Write>(
         mdcv: mdcv.as_deref(),
         clli: clli.as_deref(),
         amve: amve.as_deref(),
+        dvvc: None,
         clap,
         tapt,
     };
@@ -2110,6 +2111,7 @@ mod tests {
                 mdcv: None,
                 clli: None,
                 amve: None,
+                dvvc: None,
                 clap: None,
                 tapt: None,
             },

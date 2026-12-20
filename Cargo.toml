@@ -10,11 +10,11 @@ publish = false
 [dependencies]
 # The pipeline crates, pinned by rev. hevc and av1 pin the same isobmff rev, so the tree holds
 # one isobmff copy.
-isobmff = { git = "https://github.com/dobbo-ca/isobmff-rs", rev = "bfbd0fa1416e2c4a3de692be81c809fac7853b40" }
-hevc = { git = "https://github.com/dobbo-ca/hevc-rs", rev = "a8d415ad0b6ec8e1cd68ab720524a484074ac720" }
+isobmff = { git = "https://github.com/dobbo-ca/isobmff-rs", rev = "9f8248ccb47f7ef1ec8ac12d0a69fe7aacdf3c8a" }
+hevc = { git = "https://github.com/dobbo-ca/hevc-rs", rev = "c148cdc2f5e2b50044946fe36dcd9cbb177e1d16" }
 # `unstable-video`: the video encoder (key and inter frames), whose API may change in any av1
 # release; the rev pin holds it.
-av1 = { git = "https://github.com/dobbo-ca/av1-rs", rev = "d6793b434497d73062b8103c72a7657b1db5ca0a", features = ["unstable-video"] }
+av1 = { git = "https://github.com/dobbo-ca/av1-rs", rev = "1cf9514ba3ce610aa562af66b63667f857f64d6c", features = ["unstable-video"] }
 yuvscale = { git = "https://github.com/dobbo-ca/yuvscale-rs", rev = "06ed23623b91c7b71d3557f8c15af8a565249d81" }
 
 [features]
