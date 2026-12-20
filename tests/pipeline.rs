@@ -14,7 +14,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Mutex, MutexGuard};
 
 use vidcopy::{
-    Error, Keep, KeepStage, Limits, Params, Unsupported, encode_av1, encode_av1_capped,
+    Error, Keep, KeepStage, Limits, Params, Pre, Unsupported, encode_av1, encode_av1_capped,
     encode_av1_unchecked, rate,
 };
 
@@ -692,6 +692,48 @@ fn key_frame_at_every_fragment_start() {
     assert_eq!(frames.len(), 240);
     for (i, &(sync, _)) in frames.iter().enumerate() {
         assert_eq!(sync, i.is_multiple_of(50), "frame {i}");
+    }
+}
+
+/// The pre-check inputs (pipeline.md, Pre-check) of a copy at cap 360: `video_bytes` is the sum
+/// of the source's video sample sizes, `copy_pixels` the copy's width x height x its sample
+/// count (the kept frames), and `bit_depth` the source's. `pq.mov` keeps every frame; `m4_8s.mov`
+/// read at 50 fps keeps 25 fps.
+#[test]
+fn pre_check_inputs() {
+    let _g = serial();
+    let cancel = AtomicBool::new(false);
+    let lim = isobmff::Limits::default();
+    let m4 = retimed(&fixture("m4_8s.mov"), 5, 6);
+    for (name, src, depth) in [("pq.mov", fixture("pq.mov"), 10), ("m4_8s.mov x5/6", m4, 8)] {
+        let mut body = Vec::new();
+        let c = encode_av1_unchecked(
+            Cursor::new(&src),
+            &mut body,
+            &cap360(),
+            &Limits::default(),
+            &cancel,
+        )
+        .unwrap();
+        let movie = isobmff::parse_movie(&src, &lim, &cancel).unwrap();
+        let video_bytes: u64 = movie
+            .video_track()
+            .unwrap()
+            .samples(Cursor::new(&src), &lim, &cancel)
+            .map(|s| s.unwrap().range.length)
+            .sum();
+        let file = [c.head, body].concat();
+        let movie = isobmff::parse_movie(&file, &lim, &cancel).unwrap();
+        let t = movie.video_track().unwrap();
+        let (w, h) = t.entries[0].size.unwrap();
+        let frames = t.samples(Cursor::new(&file), &lim, &cancel).count() as u64;
+        let want = Pre {
+            video_bytes,
+            copy_pixels: u64::from(w) * u64::from(h) * frames,
+            bit_depth: depth,
+        };
+        eprintln!("{name}: {want:?}");
+        assert_eq!(c.pre, want, "{name}");
     }
 }
 
@@ -1727,10 +1769,19 @@ fn keep_original_under_20_percent() {
     let _g = serial();
     for name in ["aac_v1.mov", "aac_late.mov"] {
         let src = fixture(name);
+        let c = encode_av1_unchecked(
+            Cursor::new(&src),
+            Vec::new(),
+            &cap360(),
+            &Limits::default(),
+            &AtomicBool::new(false),
+        )
+        .unwrap();
         let want = Keep {
             stage: KeepStage::Measured,
             source_bytes: src.len() as u64,
-            copy_bytes: copy(&src, &cap360()).unwrap().len() as u64,
+            copy_bytes: c.bytes,
+            pre: Some(c.pre),
         };
         let keep = 5 * want.copy_bytes > 4 * want.source_bytes;
         eprintln!("{name}: {want:?}, keep the original: {keep}");

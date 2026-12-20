@@ -33,7 +33,7 @@ the AV1 copy reads; there is no full-quality option until one is defined.
 
 A copy that saves less than 20% of the source file's bytes is not worth keeping. After the
 copy is written, `encode_av1` returns `Err(KeepOriginal(Keep { stage: Measured, source_bytes,
-copy_bytes }))` when `5 * copy_bytes > 4 * source_bytes` (exact integers: a copy at exactly 80%
+copy_bytes, pre }))` when `5 * copy_bytes > 4 * source_bytes` (exact integers: a copy at exactly 80%
 of the source is kept as a copy). `copy_bytes` is `Copied::bytes`, the head plus the body bytes
 written, counted by a wrapper on the body writer; `source_bytes` is the source's length, from a
 seek to its end after the copy is done.
@@ -44,6 +44,17 @@ another copy of the same source (each copy is checked on its own); the pipeline 
 its own copy. `KeepOriginal` is not an `Unsupported` code, and a `Measured` keep is not retried
 automatically: the same source gives the same copy. vidcopy only holds a `Write`, so on `Err` the caller discards the body it
 stored (its file or buffer) and keeps the original.
+
+## Pre-check
+
+The source's bits per copy pixel are `β = 8 x video_bytes / copy_pixels`: `video_bytes` is the
+sum of every video sample's size in the source, and `copy_pixels` is the copy's width x height
+x kept frames. Both are known before the first decode (walks A and B and the size rule), so a
+source with a low β could be refused before any work. That is log-only here: there is no limit,
+and nothing is refused on β. `Copied::pre` carries `Pre { video_bytes, copy_pixels, bit_depth }`
+for every copy, kept or not, and so does `Keep::pre` (`Some` from `encode_av1`, `None` from
+`keep_check`, which only sees byte counts). A later PR switches the refusal on, with a limit
+fitted per source codec and bit depth.
 
 ## Order of operations
 

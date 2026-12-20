@@ -21,7 +21,9 @@ use isobmff::{
 use crate::arith::{floor_div, mul, sub};
 use crate::cap::{self, ByteCap};
 use crate::rate::{self, Classifier, Keeper};
-use crate::{Copied, Error, Head, Limits, Params, Unsupported, keep_check, scale, sei, timing};
+use crate::{
+    Copied, Error, Head, Keep, Limits, Params, Pre, Unsupported, keep_check, scale, sei, timing,
+};
 
 const MIB: usize = 1 << 20;
 /// The `max_alloc` shares (`docs/pipeline.md`, Budgets): demux, HEVC decode, scaler, vidcopy's
@@ -80,6 +82,7 @@ const APERTURE: Error = Error::Unsupported(Unsupported::ApertureBox);
 const CONTAINER: Error = Error::Unsupported(Unsupported::Container);
 const DOLBY: Error = Error::Unsupported(Unsupported::DolbyVision);
 const WRITER: Error = Error::Malformed("writer");
+const SAMPLE_BYTES: Error = Error::Malformed("sample bytes");
 
 /// Writes the AV1 copy of the HEVC video in `src`: the body (the movie fragments) goes to
 /// `av1_body` as it is made and the head (`ftyp`, `moov`, `sidx`) is returned with the copy's
@@ -115,7 +118,13 @@ pub fn encode_av1<R: Read + Seek, W: Write>(
     cancel: &AtomicBool,
 ) -> Result<Copied, Error> {
     let (copy, source_bytes) = encode(src, av1_body, params, limits, cancel, None)?;
-    keep_check(source_bytes, copy.bytes)?;
+    keep_check(source_bytes, copy.bytes).map_err(|e| match e {
+        Error::KeepOriginal(k) => Error::KeepOriginal(Keep {
+            pre: Some(copy.pre),
+            ..k
+        }),
+        e => e,
+    })?;
     Ok(copy)
 }
 
@@ -264,6 +273,7 @@ fn encode<R: Read + Seek, W: Write>(
     let mut walk_err = None;
     let mut first = None;
     let mut max_sample = 0u64;
+    let mut video_bytes = 0u64;
     let walk = track.presentation(sh, &demux, cancel).map_while(|s| {
         let r = s.map_err(Error::from).and_then(|s| {
             let p = pts(&s)?;
@@ -272,6 +282,7 @@ fn encode<R: Read + Seek, W: Write>(
                 first = Some(p);
             }
             max_sample = max_sample.max(s.range.length);
+            video_bytes = video_bytes.checked_add(s.range.length).ok_or(SAMPLE_BYTES)?;
             Ok((i128::from(s.dts), i64::from(s.cto), s.duration))
         });
         match r {
@@ -292,10 +303,11 @@ fn encode<R: Read + Seek, W: Write>(
 
     // Walk B: the kept frames, their smallest gap and the most of them in one second.
     let mut keeper = Keeper::new(ts, target, params.full_frame_rate)?;
+    let mut kept = 0u64;
     for s in track.presentation(sh, &demux, cancel) {
-        keeper.push(pts(&s?)?)?;
+        kept = kept.saturating_add(u64::from(keeper.push(pts(&s?)?)? == Some(true)));
     }
-    keeper.finish()?;
+    kept = kept.saturating_add(u64::from(keeper.finish()? == Some(true)));
     // The video encoder needs a gap: with one kept frame, 1 s, which gives the same level as
     // none (the picture size bounds every rate check of the level at one frame per second).
     let timing = av1::VideoTiming {
@@ -307,6 +319,14 @@ fn encode<R: Read + Seek, W: Write>(
     // Level and byte check; the level before the encoder, so that a copy above 4.1 is
     // `LevelLimit` whatever its encoder would need.
     let size = scale::size(src_size.0, src_size.1, params.short_side_cap)?;
+    let pre = Pre {
+        video_bytes,
+        copy_pixels: u64::from(size.0)
+            .checked_mul(u64::from(size.1))
+            .and_then(|p| p.checked_mul(kept))
+            .ok_or(SAMPLE_BYTES)?,
+        bit_depth: info.bit_depth_luma,
+    };
     let seq_level_idx = av1::choose_level(size.0, size.1, &timing, None, &av1_limits)?;
     let level = cap::Level::av1(seq_level_idx)?;
     let bytecap = ByteCap::new(level, size.0, size.1, ts)?;
@@ -533,7 +553,7 @@ fn encode<R: Read + Seek, W: Write>(
         .and_then(|h| h.checked_add(body))
         .ok_or(WRITER)?;
     let source_bytes = Shared(&cell).seek(SeekFrom::End(0)).map_err(io_err)?;
-    Ok((Copied { head, bytes }, source_bytes))
+    Ok((Copied { head, bytes, pre }, source_bytes))
 }
 
 /// `max_alloc` covers every share, or `LimitExceeded`.

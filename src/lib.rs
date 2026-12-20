@@ -9,7 +9,7 @@
 //! - [`cap`]: the byte check of the AV1 copy (`docs/cap.md`) and the AV1 level table.
 //! - [`sei`]: HEVC SEI messages to AV1 metadata OBUs.
 //! - [`Params`], [`Limits`], [`Head`], [`Copied`]: the types of the pipeline call; [`keep_check`],
-//!   [`Keep`] and [`KeepStage`]: the 20% saving rule.
+//!   [`Keep`], [`KeepStage`] and [`Pre`]: the 20% saving rule and the pre-check inputs.
 //!
 //! Everything is exact integer arithmetic; no floats appear in rate or timing code.
 #![deny(unsafe_code)]
@@ -34,7 +34,7 @@ pub mod scale;
 pub mod sei;
 pub mod timing;
 
-pub use error::{Error, Keep, KeepStage, Unsupported, keep_check};
+pub use error::{Error, Keep, KeepStage, Pre, Unsupported, keep_check};
 pub use pipeline::encode_av1;
 
 // The copy without the keep check, for the fixture tests that read a copy the check would
@@ -104,6 +104,8 @@ pub struct Copied {
     /// Every byte of the copy: the head and the body. A caller passes it to [`keep_check`] for
     /// another copy it makes of the same source; each copy is checked on its own.
     pub bytes: u64,
+    /// The pre-check inputs of this copy, kept or not (`docs/pipeline.md`, Pre-check).
+    pub pre: Pre,
 }
 
 /// Checked `i128` arithmetic for the timestamp rules. Every product in them fits `i128` for
