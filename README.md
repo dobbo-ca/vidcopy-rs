@@ -28,7 +28,7 @@ dependencies pinned by rev:
 | `cap` | `cap::ByteCap`: the check of the AV1 copy's compressed-size bound and bitrate cap after each frame (the encoder's own rate cap holds the bitrate); `cap::Level::av1`: the AV1 level table |
 | `sei` | `sei::State`: HEVC SEI messages to AV1 metadata OBUs |
 | `encode_av1` | the AV1 copy: demux, HEVC decode, keep or drop, scale, AV1 encode, fragmented MP4 |
-| root | `Params`, `Limits`, `Head`, `Copied` and `Error`, with each pipeline crate's errors mapped to its codes; `keep_check`: a copy that saves less than 20% of the source's bytes is `Error::KeepOriginal` (docs/pipeline.md, Keep the original) |
+| root | `Params`, `Limits`, `Head`, `Copied` and `Error`, with each pipeline crate's errors mapped to its codes; `keep_check`: a copy that saves less than 20% of the source's bytes is `Error::KeepOriginal` (docs/pipeline.md, Keep the original); `Pre`: the log-only pre-check inputs of every copy (Pre-check) |
 
 The rules are specified in [docs/rate.md](docs/rate.md), [docs/cap.md](docs/cap.md) and
 [docs/pipeline.md](docs/pipeline.md); the tests are listed in [docs/testing.md](docs/testing.md).

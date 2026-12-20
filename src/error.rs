@@ -33,6 +33,21 @@ pub struct Keep {
     pub source_bytes: u64,
     /// The copy's length in bytes (one copy; each copy is checked on its own).
     pub copy_bytes: u64,
+    /// The copy's pre-check inputs: `Some` from `encode_av1`, `None` from `keep_check`.
+    pub pre: Option<Pre>,
+}
+
+/// The pre-check inputs, known before the first decode (docs/pipeline.md, Pre-check): the
+/// source's bits per copy pixel are `8 x video_bytes / copy_pixels`. Log-only until a limit is
+/// fitted; nothing is refused on them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Pre {
+    /// The bytes of every sample of the source video track.
+    pub video_bytes: u64,
+    /// The copy's width x height x kept frames.
+    pub copy_pixels: u64,
+    /// The source's luma bit depth (8 or 10).
+    pub bit_depth: u8,
 }
 
 /// Where a keep-original check ran.
@@ -139,6 +154,7 @@ pub fn keep_check(source_bytes: u64, copy_bytes: u64) -> Result<(), Error> {
             stage: KeepStage::Measured,
             source_bytes,
             copy_bytes,
+            pre: None,
         }));
     }
     Ok(())
@@ -268,6 +284,7 @@ mod tests {
             stage: KeepStage::Measured,
             source_bytes,
             copy_bytes,
+            pre: None,
         }))
     }
 
