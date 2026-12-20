@@ -879,6 +879,38 @@ fn entry_child(file: &[u8], kind: &[u8; 4]) -> (usize, usize) {
     (e.offset as usize, entry.offset as usize)
 }
 
+/// The bytes after the last child of the video sample entry of `unspec.mov` (its `hvcC`, the
+/// entry and its parents grown to hold them; `moov` is after the media data, so no chunk moves):
+/// the QuickTime terminator (exactly 4 zero bytes) copies; 4 non-zero bytes, and 1, 3, 5 or 7
+/// bytes, are `SampleEntryBox`.
+#[test]
+fn entry_tail() {
+    let _g = serial();
+    let src = fixture("unspec.mov");
+    let (_, entry) = entry_child(&src, b"hvcC");
+    let be = |f: &[u8], at: usize| u32::from_be_bytes(f[at..at + 4].try_into().unwrap());
+    let with = |tail: &[u8]| {
+        let mut f = src.clone();
+        let end = entry + be(&f, entry) as usize;
+        let mut at = entry + 8;
+        for kind in [
+            b"hvc1", b"stsd", b"stbl", b"minf", b"mdia", b"trak", b"moov",
+        ] {
+            at = f[..at].windows(4).rposition(|w| w == kind).unwrap();
+            let size = be(&f, at - 4) + tail.len() as u32;
+            f[at - 4..at].copy_from_slice(&size.to_be_bytes());
+        }
+        f.splice(end..end, tail.iter().copied());
+        copy(&f, &cap360()).err()
+    };
+    assert_eq!(with(&[0; 4]), None);
+    let refused = Some(Error::Unsupported(Unsupported::SampleEntryBox));
+    assert_eq!(with(&[0, 0, 0, 1]), refused);
+    for n in [1, 3, 5, 7] {
+        assert_eq!(with(&vec![0; n]), refused, "{n}");
+    }
+}
+
 #[test]
 fn source_entry_disagrees() {
     let _g = serial();

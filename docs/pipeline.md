@@ -196,6 +196,7 @@ Level 6 or above that needs more is `LimitExceeded`.
 | an entry other than `hvc1`, `hev1` | `Codec` |
 | an entry child outside `hvcC colr pasp clap mdcv clli amve btrt fiel`, a repeated one, an ICC `colr`, an interlaced `fiel` | `SampleEntryBox` |
 | a video entry width or height other than the SPS size after the conformance window | `SampleEntryBox` |
+| bytes in the video entry after its last child other than none or exactly 4 zero bytes (the optional terminator of Apple's QuickTime File Format, Video sample description; isobmff-rs skips any tail under 8 bytes) | `SampleEntryBox` |
 | colour codes outside primaries {1, 2, 5, 6, 9}, transfer {1, 2, 6, 13, 14, 15, 16, 18}, matrix {1, 2, 5, 6, 9} (each field on its own; the copy keeps the codes, 2 included); no VUI | `Colour` |
 | an MDCV (137) or CLL (144) SEI message, in the `hvcC` or a sample, whose payload differs from the entry's `mdcv` or `clli` payload when the entry has that box (both have the same layout; the SEI length rule comes first) | `Colour` |
 | an `nclx` or `nclc` `colr` whose primaries, transfer or matrix differ from the VUI's, or an `nclx` full-range flag other than `video_full_range_flag` | `Colour` |
