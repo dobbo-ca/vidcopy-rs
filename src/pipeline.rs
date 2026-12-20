@@ -165,7 +165,8 @@ pub fn encode_av1_capped<R: Read + Seek, W: Write>(
 
 /// [`encode_av1_unchecked`] at `speed`, with av1's rate cap at `max_bytes` a second, or with no
 /// rate cap when `max_bytes` is `None` (then vidcopy's own byte check of the level, `cap.rs`, is
-/// skipped too), for the data runs that measure the copy against the cap.
+/// skipped too), for the data runs that measure the copy against the cap. The writer still refuses
+/// a 2 s fragment past its 32 MiB share (`LimitExceeded`): 67 to 130 Mbit/s.
 ///
 /// # Errors
 ///
@@ -355,7 +356,8 @@ fn encode<R: Read + Seek, W: Write>(
     let seq_level_idx = av1::choose_level(size.0, size.1, &timing, None, &av1_limits)?;
     let level = cap::Level::av1(seq_level_idx)?;
     let bytecap = ByteCap::new(level, size.0, size.1, ts)?;
-    // A data run with no rate cap (`knobs` max_bytes `None`) skips the level's byte check too.
+    // A data run with no rate cap (`knobs` max_bytes `None`) skips `ByteCap` too: its byte check
+    // and its two timing checks (av1 refuses the same timing as `InvalidInput`).
     let bytecap = (!matches!(knobs, Some((None, _)))).then_some(bytecap);
 
     // Edits: AV1 has no reorder, so delta is 0 (design 7.3). The probe refused a rate other than 1.
