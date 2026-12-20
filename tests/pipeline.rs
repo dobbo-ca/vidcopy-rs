@@ -1646,7 +1646,10 @@ fn encode_with_knobs() {
         Some(1000),
         fast,
     );
-    assert_eq!(r.map(|c| c.bytes), Err(Error::Unsupported(Unsupported::RateCap)));
+    assert_eq!(
+        r.map(|c| c.bytes),
+        Err(Error::Unsupported(Unsupported::RateCap))
+    );
 }
 
 /// The peak heap of a copy of `name` above the heap in use before it, and the copy. The body
