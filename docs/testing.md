@@ -100,6 +100,10 @@ the docs, that sets av1's rate cap to 1,000 bytes a second) is `Unsupported(Rate
 early: nothing is written to the body (the writer is made only when the first frame passes, and
 it writes a fragment only at a cut, the first at 2 s, or at the end), and a reader counting the
 bytes the copy reads shows less than half the source read (a whole copy reads every sample).
+`encode_av1_with` (a `fixtures`-feature function, hidden from the docs, that sets the speed and
+the rate cap, or no rate cap, for data runs) at `Speed::Fast` with no cap gives the same copy of
+`m4_8s.mov` as `encode_av1_unchecked`, and with a cap of 1,000 bytes a second is
+`Unsupported(RateCap)`.
 Four 2184x1080 10-bit frames of noise (about the largest default copy), each shifted one chroma
 sample from the last, encode through av1's `VideoEncoder` (`Speed::Fast`, `q` 75, 8 threads,
 key interval 60, without the copy's rate cap): a key frame, two inter frames and a key frame

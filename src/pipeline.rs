@@ -159,17 +159,39 @@ pub fn encode_av1_capped<R: Read + Seek, W: Write>(
     cancel: &AtomicBool,
     max_bytes: u64,
 ) -> Result<Copied, Error> {
-    encode(src, av1_body, params, limits, cancel, Some(max_bytes)).map(|(copy, _)| copy)
+    let knobs = Some((Some(max_bytes), av1::Speed::Fast));
+    encode(src, av1_body, params, limits, cancel, knobs).map(|(copy, _)| copy)
 }
 
-/// The copy and the source file's length. `max_bytes` replaces the level's rate cap (tests).
-fn encode<R: Read + Seek, W: Write>(
+/// [`encode_av1_unchecked`] at `speed`, with av1's rate cap at `max_bytes` a second, or with no
+/// rate cap when `max_bytes` is `None`, for the data runs that measure the copy against the cap.
+///
+/// # Errors
+///
+/// As [`encode_av1_unchecked`].
+#[cfg(feature = "fixtures")]
+pub fn encode_av1_with<R: Read + Seek, W: Write>(
     src: R,
     av1_body: W,
     params: &Params,
     limits: &Limits,
     cancel: &AtomicBool,
     max_bytes: Option<u64>,
+    speed: av1::Speed,
+) -> Result<Copied, Error> {
+    let knobs = Some((max_bytes, speed));
+    encode(src, av1_body, params, limits, cancel, knobs).map(|(copy, _)| copy)
+}
+
+/// The copy and the source file's length. `knobs` (tests and data runs) replaces the level's
+/// rate cap with `max_bytes` (`None`: no cap) and `Speed::Fast` with its speed.
+fn encode<R: Read + Seek, W: Write>(
+    src: R,
+    av1_body: W,
+    params: &Params,
+    limits: &Limits,
+    cancel: &AtomicBool,
+    knobs: Option<(Option<u64>, av1::Speed)>,
 ) -> Result<(Copied, u64), Error> {
     if params.q > 100 || params.r > 2 {
         return Err(Error::Invalid("params"));
@@ -432,17 +454,20 @@ fn encode<R: Read + Seek, W: Write>(
         color,
     };
     let quality = u32::from(params.q).saturating_sub(params.r.saturating_mul(15));
-    let max_bytes = match max_bytes {
-        Some(b) => b,
-        None => u64::from(level.cap_kbps).checked_mul(125).ok_or(TIMING)?,
+    let (max_bytes, speed) = match knobs {
+        Some(k) => k,
+        None => {
+            let b = u64::from(level.cap_kbps).checked_mul(125).ok_or(TIMING)?;
+            // `Fast` from 2026-12-19 (`Default` before).
+            (Some(b), av1::Speed::Fast)
+        }
     };
     let opts = av1::VideoOptions {
         quality: u8::try_from(quality).unwrap_or(0),
-        // `Fast` from 2026-12-19 (`Default` before).
-        speed: av1::Speed::Fast,
+        speed,
         timing,
         key_interval: KEY_INTERVAL,
-        rate_cap: Some(av1::RateCap {
+        rate_cap: max_bytes.map(|max_bytes| av1::RateCap {
             max_bytes,
             window: u64::from(ts),
         }),

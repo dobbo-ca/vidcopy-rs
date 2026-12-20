@@ -15,7 +15,7 @@ use std::sync::{Mutex, MutexGuard};
 
 use vidcopy::{
     Error, Keep, KeepStage, Limits, Params, Pre, Unsupported, encode_av1, encode_av1_capped,
-    encode_av1_unchecked, rate,
+    encode_av1_unchecked, encode_av1_with, rate,
 };
 
 /// The heap in use and its peak, in bytes.
@@ -1613,6 +1613,40 @@ fn rate_cap_stops_early() {
     assert!(body.is_empty(), "{} body bytes", body.len());
     let (read, len) = (reader.n, src.len());
     assert!(read < len / 2, "read {read} of {len} bytes");
+}
+
+/// `encode_av1_with` at `Speed::Fast` with no rate cap gives the copy of `encode_av1_unchecked`
+/// (the level's cap does not fire on `m4_8s.mov`), and with a cap of 1,000 bytes a second it is
+/// `RateCap`, as `encode_av1_capped`.
+#[test]
+fn encode_with_knobs() {
+    let _g = serial();
+    let src = fixture("m4_8s.mov");
+    let (params, limits, cancel) = (cap360(), Limits::default(), AtomicBool::new(false));
+    let mut want = Vec::new();
+    let c = encode_av1_unchecked(Cursor::new(&src), &mut want, &params, &limits, &cancel).unwrap();
+    let fast = av1::Speed::Fast;
+    let mut body = Vec::new();
+    let w = encode_av1_with(
+        Cursor::new(&src),
+        &mut body,
+        &params,
+        &limits,
+        &cancel,
+        None,
+        fast,
+    );
+    assert_eq!(w.map(|w| (w.head, body)), Ok((c.head, want)));
+    let r = encode_av1_with(
+        Cursor::new(&src),
+        Vec::new(),
+        &params,
+        &limits,
+        &cancel,
+        Some(1000),
+        fast,
+    );
+    assert_eq!(r.map(|c| c.bytes), Err(Error::Unsupported(Unsupported::RateCap)));
 }
 
 /// The peak heap of a copy of `name` above the heap in use before it, and the copy. The body
