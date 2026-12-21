@@ -2,7 +2,8 @@
 //! vidgate-rs (`examples/vidcopy_check.rs`), never part of vidcopy-rs's crate.
 //! Usage: vidcopy_check SOURCE COPY SHORT_SIDE_CAP [score-floor-waived]
 //! With `score-floor-waived` (a copy too small for the score floors), the copy passes when
-//! `reference.ssimulacra2` is the only check that fails; every other check must pass.
+//! `reference.ssimulacra2` is the only check that fails and its p1 is at least 5500; every other
+//! check must pass.
 use std::fs::File;
 use std::io::BufReader;
 use std::process::ExitCode;
@@ -47,7 +48,8 @@ fn main() -> ExitCode {
             let json = record.to_json();
             println!("{copy}: {json}");
             let failed = failed_checks(&json);
-            let ok = record.pass() || (waived && failed == ["reference.ssimulacra2"]);
+            let low = record.ssimulacra2.is_some_and(|f| f.p1 >= 5500);
+            let ok = record.pass() || (waived && low && failed == ["reference.ssimulacra2"]);
             if ok {
                 ExitCode::SUCCESS
             } else {
