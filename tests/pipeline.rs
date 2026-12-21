@@ -2165,7 +2165,8 @@ fn dolby_vision_refused() {
     // 0x81 instead of 0x80.
     let samples = video_samples(&src);
     let (at, n) = rpu_nal(&src, &samples[5]);
-    let end = at + n - 1;
+    // The terminator is the last byte that is not zero: zero bytes can follow it.
+    let end = (at..at + n).rev().find(|&i| src[i] != 0).expect("a terminator");
     assert_eq!(src[end], 0x80);
     for (i, v) in [(at, 0x60), (at + 1, 0x02), (end, 0x81)] {
         let mut f = src.clone();
