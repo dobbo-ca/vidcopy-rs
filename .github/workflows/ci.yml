@@ -56,6 +56,8 @@ jobs:
           cache-to: ${{ github.event_name != 'pull_request' && 'type=gha,mode=max,scope=vidcopy-rs-pipeline' || '' }}
       - name: SSIMULACRA2 of the m4a copy
         run: cat quality/score.txt
+      - name: Dolby Vision copies (FFmpeg 9.1 and vidgate at 5764615)
+        run: cat quality/dovi.txt quality/gate.txt
       - name: Files for the macos job
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with: { name: macos-files, path: quality/macos, retention-days: 7, if-no-files-found: error }

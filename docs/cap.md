@@ -20,8 +20,9 @@ compressed-size bound in two places:
 ## Inputs
 
 - `Level`: `cap_kbps` (`MainMbps` of the chosen level in kbps, so 1500 at 2.0 and 3000 at 2.1,
-  or for a Dolby Vision source the lower of that and the DV level's main-tier limit), `main_cr` (`MainCR`: 2 up to 3.1, 4 at 4.x)
-  and `max_display_rate` (`MaxDisplayRate`).
+  or for a Dolby Vision source the lower of that and the DV level's main-tier limit,
+  `Level::with_dv`), `main_cr` (`MainCR`: 2 up to 3.1, 4 at 4.x) and `max_display_rate`
+  (`MaxDisplayRate`).
 - The copy's coded size `W x H` and the timescale `ts`.
 - Per kept frame, in increasing `pts`: its `pts`, its planned decode gap `Δ_t` from the timestamp
   pass (the last frame uses the previous gap; `None` when only one frame is kept), the sample

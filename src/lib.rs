@@ -27,6 +27,7 @@
 )]
 
 pub mod cap;
+mod dolby;
 mod error;
 mod pipeline;
 pub mod rate;

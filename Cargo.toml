@@ -16,6 +16,8 @@ hevc = { git = "https://github.com/dobbo-ca/hevc-rs", rev = "c148cdc2f5e2b500449
 # release; the rev pin holds it.
 av1 = { git = "https://github.com/dobbo-ca/av1-rs", rev = "1cf9514ba3ce610aa562af66b63667f857f64d6c", features = ["unstable-video"] }
 yuvscale = { git = "https://github.com/dobbo-ca/yuvscale-rs", rev = "06ed23623b91c7b71d3557f8c15af8a565249d81" }
+# Dolby Vision RPU, dvvC and T.35 carriage; the same rev as vidgate's.
+dovi = { git = "https://github.com/dobbo-ca/dovi-rs", rev = "3fe7e1ea96471beadb1f91366925cf329c15425a" }
 
 [features]
 # Builds the pipeline tests over the CI fixtures (`tests/fixtures/make.sh`, `docs/testing.md`).

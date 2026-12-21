@@ -5,17 +5,20 @@ yuvscale-rs, encodes it with av1-rs and writes a fragmented MP4 with isobmff-rs.
 `encode_av1(src, av1_body, &Params, &Limits, &cancel) -> Result<Copied, Error>`. The copy has
 the AV1 video, every AAC (`mp4a`) audio, timed metadata (`mebx`) and time code (`tmcd`) track
 of the source copied sample for sample, the `tref` of every track, the raw
-metadata boxes (`udta`, `meta`, `uuid`) byte for byte, and the video `tapt` scaled. The probe
+metadata boxes (`udta`, `meta`, `uuid`) byte for byte, and the video `tapt` scaled. A Dolby
+Vision 8.4 source gives an AV1 Dolby Vision 10.4 copy (Dolby Vision, below). The probe
 (below) refuses what it lists; the boxes inside the video track that the re-encode rebuilds (a QuickTime `ctab` or
 `load`, say) are not carried over.
 
 ## Dependencies
 
-The four crates are git dependencies pinned by `rev` (`Cargo.toml`); the only crates.io crate in
+The five crates are git dependencies pinned by `rev` (`Cargo.toml`); the only crates.io crate in
 the tree is `rayon`, through yuvscale. hevc-rs and av1-rs pin the same isobmff-rs rev, so the
 tree holds one isobmff copy and a demux fix reaches every crate at once. av1-rs is built with
 its `unstable-video` feature, the video encoder (`VideoEncoder`), whose API may change in any
-av1-rs release; the rev pin holds it.
+av1-rs release; the rev pin holds it. dovi-rs (Dolby Vision RPUs, no dependencies) is pinned at
+the same rev as vidgate-rs's, so the copy and its gate read RPUs with the same code; a bump
+moves both. Only `src/dolby.rs` calls it.
 
 ## Types
 
@@ -90,6 +93,7 @@ One reader serves every walk; nothing grows with the length of the source.
    depth, colour codes equal to the `hvcC` VUI). Order: the k-th output picture must carry the
    decode number of the k-th sample in presentation order (equal times in decode order), or
    `Timing("timing: output order")`, equal times included. Its SEI updates the `sei` state,
+   its Dolby Vision RPU (read with its sample) goes through the rewriter (Dolby Vision, below),
    and a dropped picture stops there. A kept one is scaled (none when size and siting are
    unchanged), encoded by the video encoder with its metadata OBUs, checked by
    `ByteCap::check`, and pushed to isobmff `MovieWriter`. A fragment is cut when
@@ -97,8 +101,9 @@ One reader serves every walk; nothing grows with the length of the source.
    encode, because a fragment starts with a key frame. Before the cut, every
    sample of a copied track whose decode time is before the new fragment's first `pts` (each in its own
    timescale, edit lists left out) goes into the fragment being closed, in decode order.
-7. After the decoder flush: the output count must equal the sample count and every kept frame
-   must have been written (`Timing("timing: output count")`). The audio left goes into the last
+7. After the decoder flush: the output count must equal the sample count, every kept frame
+   must have been written and, for a Dolby Vision source, no RPU may be left held
+   (`Timing("timing: output count")`). The audio left goes into the last
    fragment, then the writer returns the head. Last, the keep check (above).
 
 Each sample's duration is the next kept `pts` minus its own; the last one ends at
@@ -110,7 +115,8 @@ a sync sample that depends on no other (`sample_depends_on` 2) and may be depend
 of the encoder refreshes at least one reference slot. The composition offset is 0 and there is
 no reorder: the encoder returns each frame's unit at once, shown, with no flush. The `av01`
 entry keeps `pasp`, `mdcv`, `clli`, `amve` whole; `clap` and the `tkhd` size are scaled
-exactly; `colr` is `nclx` from the VUI.
+exactly; `colr` is `nclx` from the VUI; for a Dolby Vision source a `dvvC` comes straight after
+the `av1C` (Dolby Vision, below).
 
 Audio samples keep their bytes, durations and flags (`WriteSample::copy`); the `mp4a` entry,
 `hdlr` and `sgpd` boxes are copied byte for byte, and the `smhd` balance is kept. The audio edit list
@@ -159,7 +165,7 @@ frame and is the one in the `av1C`.
 | demux | 64 MiB | each isobmff read call, its own 64 MiB; single boxes and audio samples read whole at most 1 MiB. What the copy holds throughout is not counted here: the raw boxes and audio entries and `hdlr`s are capped by the 16 MiB `MetadataSize` rule, the audio `sgpd` and `sbgp` copies only by their call's 64 MiB |
 | decode | 352 MiB | hevc, its DPB the only picture queue |
 | scale | 32 MiB | yuvscale |
-| frames | 128 MiB | vidcopy's buffers: one source picture, the copy picture (8 and 16 bit), the largest sample |
+| frames | 128 MiB | vidcopy's buffers: one source picture, the copy picture (8 and 16 bit), the largest sample; for a Dolby Vision source also the held RPUs (at most 32, each within one dovi-rs call's 1 MiB) and two dovi-rs calls, about 34 MiB more (Dolby Vision, below) |
 | encode | 160 MiB | av1: the video encoder's stream (4 reference frames, the quarter-size planes of the latest, the timing and rate cap rings), held for the whole copy, plus one frame's working set |
 | mux | 32 MiB | isobmff writer, one 2 s fragment (audio included) |
 | total | 768 MiB | the least `max_alloc` a call accepts |
@@ -192,9 +198,10 @@ Level 6 or above that needs more is `LimitExceeded`.
 | a `meta` at any level whose `iloc` has an extent at a file offset (construction method 0), or a `meta` that cannot be read | `Container` |
 | a `udta`, `meta` or `uuid` that isobmff does not place (in a `moof` or `traf`, or deeper in a `trak` than its children); two `tref` boxes in a `trak`, or a non-zero `tref` reference to a track the source does not have (from `RawHead::read`; a `tref` is otherwise copied on every track, the video's included) | `Container` |
 | a video `tapt` with more than one, a child other than `clef`, `prof`, `enof`, a repeated or malformed child, or a size that does not scale | `ApertureBox` (or `Malformed("tapt")`) |
-| `dvh1`, `dvhe` entry, a `dvcC`/`dvvC` child, or a NAL of type 62 or 63 in a sample (walk C) | `DolbyVision` |
+| `dvh1`, `dvhe` entry; an `hev1` entry with a `dvcC`/`dvvC`; a NAL of type 62 or 63 in a sample of a source without a `dvcC`/`dvvC` (walk C) | `DolbyVision` |
+| a Dolby Vision source outside 8.4, two `dvcC`/`dvvC` children included (Dolby Vision, below) | `DolbyVisionProfile` |
 | an entry other than `hvc1`, `hev1` | `Codec` |
-| an entry child outside `hvcC colr pasp clap mdcv clli amve btrt fiel`, a repeated one, an ICC `colr`, an interlaced `fiel` | `SampleEntryBox` |
+| an entry child outside `hvcC colr pasp clap mdcv clli amve btrt fiel dvcC dvvC`, a repeated one, an ICC `colr`, an interlaced `fiel` | `SampleEntryBox` |
 | a video entry width or height other than the SPS size after the conformance window | `SampleEntryBox` |
 | bytes in the video entry after its last child other than none or exactly 4 zero bytes (the optional terminator of Apple's QuickTime File Format, Video sample description; isobmff-rs skips any tail under 8 bytes); an entry with no children is `Codec` (no `hvcC`) before its tail counts | `SampleEntryBox` |
 | colour codes outside primaries {1, 2, 5, 6, 9}, transfer {1, 2, 6, 13, 14, 15, 16, 18}, matrix {1, 2, 5, 6, 9} (each field on its own; the copy keeps the codes, 2 included); no VUI | `Colour` |
@@ -244,9 +251,15 @@ no crate's error maps to it). Each crate's error maps as follows.
 | yuvscale | `Invalid(d)`; `Upscale` | `Malformed(d)`; `Malformed("upscale")` |
 | | `PixelLimit`, `AllocLimit`, `OutOfMemory` | `LimitExceeded` |
 | | `Cancelled` | `Cancelled` |
+| dovi | `Cancelled`; `LimitExceeded` | `Cancelled`; `LimitExceeded` |
+| | `Unsupported(Profile)` | `Unsupported(DolbyVisionProfile)` |
+| | any other error of the configuration record | `Unsupported(DolbyVisionProfile)` |
+| | of an RPU: `Unsupported(PrevRpu)`; `Unsupported(Av1PayloadSize)`; any other (a future variant included) | `Unsupported(DolbyVisionRpuRef)`; `Unsupported(DolbyVisionRpuSize)`; `Unsupported(DolbyVisionRpu)` |
+| | any error of the level (`config::level`) | `Unsupported(LevelLimit)` |
 
 The other `Unsupported` codes (`Sei`, `Colour`, `Size`, `PositionalBox`, `MetadataSize`,
-`SampleEntryBox`, `TrackType`, `DolbyVision`) are vidcopy's own probe results, and
+`SampleEntryBox`, `TrackType`, `DolbyVision`, `DolbyVisionProfile`, `DolbyVisionRpu`,
+`DolbyVisionRpuRef`, `DolbyVisionRpuSize`) are vidcopy's own probe and walk results, and
 `SampleEntryBox` and `TrackType` also come from the isobmff details above.
 `RateCap` also comes from vidcopy's byte check (`docs/cap.md`).
 
@@ -262,7 +275,7 @@ picture.
 | 137 mastering display colour volume | `metadata_type` 2 (MDCV), converted (below) |
 | 144 content light level | `metadata_type` 1 (CLL), the 4 bytes unchanged |
 | 5 user data unregistered, 136 time code, 147 alternative transfer, 148 ambient viewing | `metadata_type` 6 (private), payload `[payloadType] ++ payload` |
-| 4 (ITU-T T.35) starting `B5 00 3B` (Dolby Vision) | `Unsupported(DolbyVision)` |
+| 4 (ITU-T T.35) starting `B5 00 3B` (Dolby Vision; an 8.4 source carries its RPU in NAL unit 62, not in an SEI) | `Unsupported(DolbyVision)` |
 | anything else, including other T.35 (HDR10+), 45 (frame packing) and the multi-layer types | `Unsupported(Sei)` |
 
 An SEI NAL unit that is not whole `sei_message()`s followed by exactly the 0x80 trailing byte
@@ -316,6 +329,51 @@ Vector: x265 `master-display` `G(8500,39850)B(6550,2300)R(35400,14600)WP(15635,1
 3015), WP (20493, 21561), max 256,000, min 82. The Display P3 form of the same,
 `G(13250,34500)B(7500,3000)R(34000,16000)`, gives R (44564, 20972), G (17367, 45220), B (9830,
 3932).
+
+## Dolby Vision
+
+A Dolby Vision 8.4 source gives an AV1 Dolby Vision 10.4 copy; `src/dolby.rs` holds every
+dovi-rs call, each with 1 MiB and one thread.
+
+**Acceptance.** An `hvc1` entry with one `dvcC` or `dvvC` child of exactly 32 bytes that parses
+and validates, sits in the box its profile belongs in, and is profile 8, compatibility id 4
+(HLG), RPU and base layer present, no enhancement layer, `dv_md_compression` 0 and no feature
+flag. The base layer is 10-bit luma and chroma with primaries 9, matrix 9 and transfer 18. Every
+sample holds exactly one NAL unit of type 62 (the RPU) and none of type 63: none or two of type
+62 is `DolbyVisionRpu`, one of type 63 is `DolbyVisionProfile`. Anything else of a Dolby Vision
+source is `DolbyVisionProfile` (Probe, above), as is an RPU of a profile other than 8.
+
+**Each RPU** (walk C) is read in decode order: the NAL unit at most 64 KiB and the body (the
+payload without `0x19` and its trailing zero bytes) at most 512 bytes, else
+`DolbyVisionRpuSize`; then parsed (CRC included). A reuse of the previous RPU is
+`DolbyVisionRpuRef`; more than one mapping partition, a `scene_refresh_flag` above 1, or a
+`bl_video_full_range_flag` other than the VUI's is `DolbyVisionRpu`. At most 32 RPUs (twice
+H.265's largest DPB) are held at once, by decode number, else `LimitExceeded`; each leaves when
+its picture leaves the decoder, and none may be left after the flush.
+
+**Rewrite and attach.** In presentation order every picture's RPU goes through dovi-rs's
+rewriter, kept or dropped. A scene cut on a dropped frame moves to the next kept frame (one
+without DM data is `DolbyVisionRpu`); the L5 active area follows the picture size for a scaled
+copy. A kept frame's RPU is written, then wrapped as ITU-T T.35 (country `B5`, provider `003B`,
+code `00000800`, the EMDF container around the RPU without `0x19` and its trailing zero bytes)
+in a `metadata_type` 4 OBU, the last metadata OBU of the frame, after those of Order in a frame
+(SEI, above). A body outside 6..=512 bytes there is `DolbyVisionRpuSize`.
+
+**Level and cap.** The Dolby Vision level is the lowest with `w <= max_width` and
+`w * h * ts <= max_pixel_rate * g_min` (the copy's size, the timescale and the shortest kept
+gap; one frame counts as 1 frame per second), as dovi-rs's `config::level` gives it; above 09
+is `LevelLimit`. The rate cap is the lower of the AV1 level's and that level's main-tier rate
+(`Level::with_dv`, `docs/cap.md`).
+
+**`dvvC`.** The `av01` entry carries a 32-byte `dvvC` straight after `av1C`: version 1.0,
+profile 10, the level, RPU and base layer present, no enhancement layer, compatibility id 4,
+`dv_md_compression` 0, then zeros. At level 1 the payload starts `01 00 14 0D 40 00`.
+
+**Memory.** A Dolby Vision source adds about 34 MiB to the `frames` share (Budgets, above): the
+32 held RPUs, each within one dovi-rs call's 1 MiB, and two calls in flight.
+
+**CI.** FFmpeg reads the copy's `dvvC` and side data, and vidgate-rs checks the carried RPUs
+against the source's with the same dovi-rs rev (`docs/testing.md`).
 
 ## AV1 level table (`cap::Level::av1`)
 
