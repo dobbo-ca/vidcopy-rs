@@ -14,7 +14,7 @@ AV1, with its AAC (`mp4a`) audio, timed metadata (`mebx`) and time code (`tmcd`)
 offsets fail closed with an `Unsupported` code (docs/pipeline.md, Probe); the boxes inside the
 video track that the re-encode rebuilds are not carried over. The video is coded with key and
 inter frames by av1-rs's video encoder (its `unstable-video` feature): a key frame at least every
-60 frames, at the start of every 2 s fragment and after any change of a persisting HDR or
+60 frames (one fragment's frames for a 50 to 60 fps copy), at the start of every 2 s fragment and after any change of a persisting HDR or
 private SEI message; the encoder's rate cap holds each second within the AV1 level's bitrate,
 lowering a frame's quality by 15 or 30 when it must. Key frames are sync samples; inter frames
 are marked as depending on earlier ones (docs/pipeline.md). The pipeline crates are git
