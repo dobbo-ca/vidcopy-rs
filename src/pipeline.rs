@@ -51,10 +51,11 @@ fn key_interval(rate: Option<(u32, u32)>) -> u32 {
         return KEY_INTERVAL;
     };
     let (n, d) = (u64::from(n), u64::from(d));
-    if d > 0 && (d * 50..=d * 60).contains(&n) {
-        u32::try_from((n * 2).div_ceil(d)).unwrap_or(KEY_INTERVAL)
-    } else {
-        KEY_INTERVAL
+    match (d.checked_mul(50), d.checked_mul(60), n.checked_mul(2)) {
+        (Some(lo), Some(hi), Some(n2)) if d > 0 && (lo..=hi).contains(&n) => {
+            u32::try_from(n2.div_ceil(d)).unwrap_or(KEY_INTERVAL)
+        }
+        _ => KEY_INTERVAL,
     }
 }
 
