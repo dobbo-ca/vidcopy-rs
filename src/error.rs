@@ -115,8 +115,26 @@ pub enum Unsupported {
     EditList,
     /// An edit with a rate other than 1.
     EditListRate,
-    /// A Dolby Vision source.
+    /// A Dolby Vision form the copy does not read: a `dvh1`/`dvhe` entry, an `hev1` entry with a
+    /// configuration record, a NAL unit of type 62 or 63 in a source without one, or a Dolby
+    /// Vision T.35 SEI message.
     DolbyVision,
+    /// A Dolby Vision source outside profile 8.4: a configuration record (`dvcC`/`dvvC`) that is
+    /// not a 32-byte box that parses and validates, is in the box its profile does not go in, or
+    /// is not profile 8, compatibility id 4, RPU and base layer only, `dv_md_compression` 0 and
+    /// no feature flag; two records; a base layer other than 10-bit luma and chroma with
+    /// primaries 9, matrix 9 and transfer 18; a NAL unit of type 63; an RPU of profile 5 or 7.
+    DolbyVisionProfile,
+    /// An RPU the copy cannot carry: none or two in a sample, a NAL header other than `7C 01`, an
+    /// RPU that does not parse (CRC included), a `scene_refresh_flag` above 1, a
+    /// `bl_video_full_range_flag` other than the VUI's, more than one mapping partition, or a
+    /// scene cut that must move to a kept frame without DM data.
+    DolbyVisionRpu,
+    /// An RPU that reuses the previous RPU (`use_prev_vdr_rpu_flag`).
+    DolbyVisionRpuRef,
+    /// An RPU too large for AV1: a NAL unit of type 62 over 64 KiB, or an RPU body (without
+    /// `0x19` and its trailing zero bytes) outside 6..=512 bytes before or after the rewrite.
+    DolbyVisionRpuSize,
     /// A video codec, profile or coding tool the decoder does not handle.
     Codec,
 }

@@ -13,6 +13,8 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Mutex, MutexGuard};
 
+use dovi::rpu::Rpu;
+use dovi::rpu::ext::ExtMetadataBlock;
 use vidcopy::{
     Error, Keep, KeepStage, Limits, Params, Pre, Unsupported, encode_av1, encode_av1_capped,
     encode_av1_unchecked, encode_av1_with, rate,
@@ -166,10 +168,14 @@ type Checked = (Vec<av1::Frame>, Vec<u8>, Vec<u8>);
 /// or `q - 30`, read from each frame's `base_q_idx`). A copy refused with `RateCap` prints
 /// `bytes 0 ... lowered 0 ratecap 1` and fails.
 fn check(name: &str, size: (u32, u32), level: u8) -> Checked {
+    check_with(name, name, &cap360(), size, level)
+}
+
+/// [`check`] at `params`, the copy kept under `stem` ([`keep`]).
+fn check_with(name: &str, stem: &str, params: &Params, size: (u32, u32), level: u8) -> Checked {
     let src = fixture(name);
-    let params = cap360();
-    let want = kept(&src, &params);
-    let file = match copy(&src, &params) {
+    let want = kept(&src, params);
+    let file = match copy(&src, params) {
         Err(Error::Unsupported(Unsupported::RateCap)) => {
             eprintln!(
                 "copy {name}: bytes 0 source {} lowered 0 ratecap 1",
@@ -262,7 +268,7 @@ fn check(name: &str, size: (u32, u32), level: u8) -> Checked {
         file.len(),
         src.len()
     );
-    keep(name, &file);
+    keep(stem, &file);
     (frames, q_idx, file)
 }
 
@@ -1876,4 +1882,298 @@ fn copy_reports_its_bytes() {
     assert_eq!(c.bytes, (c.head.len() + body.len()) as u64);
     let source = src.len() as u64;
     assert!(5 * c.bytes <= 4 * source, "{} of {source}", c.bytes);
+}
+
+/// The video samples of `file` in decode order (the Dolby Vision fixtures have no B-frames, so
+/// this is presentation order too).
+fn video_samples(file: &[u8]) -> Vec<isobmff::Sample> {
+    let cancel = AtomicBool::new(false);
+    let lim = isobmff::Limits::default();
+    let m = isobmff::parse_movie(file, &lim, &cancel).unwrap();
+    let t = m.video_track().unwrap();
+    let samples = t.samples(Cursor::new(file), &lim, &cancel);
+    samples.map(Result::unwrap).collect()
+}
+
+/// The NAL units of a sample with 4-byte lengths: the offset of each in the sample, and its
+/// length.
+fn nals(s: &[u8]) -> Vec<(usize, usize)> {
+    let mut out = Vec::new();
+    let mut at = 0;
+    while at < s.len() {
+        let n = u32::from_be_bytes(s[at..at + 4].try_into().unwrap()) as usize;
+        out.push((at + 4, n));
+        at += 4 + n;
+    }
+    out
+}
+
+/// The file offset and length of the RPU NAL unit (first byte `7C`) of the sample `s` of `file`.
+fn rpu_nal(file: &[u8], s: &isobmff::Sample) -> (usize, usize) {
+    let base = s.range.offset as usize;
+    for (at, n) in nals(bytes(file, s.range)) {
+        if file[base + at] == 0x7C {
+            return (base + at, n);
+        }
+    }
+    panic!("no RPU");
+}
+
+/// The RPU of every video sample of the Dolby Vision source `src`, in presentation order.
+fn source_rpus(src: &[u8]) -> Vec<Vec<u8>> {
+    let cancel = AtomicBool::new(false);
+    let mut out = Vec::new();
+    for s in video_samples(src) {
+        let (at, n) = rpu_nal(src, &s);
+        let p = dovi::hevc::rpu_from_nal(&src[at..at + n], &dovi::Limits::default(), &cancel);
+        out.push(p.unwrap());
+    }
+    out
+}
+
+/// Whether each video sample of `src`, in presentation order, is kept ([`kept`]).
+fn kept_mask(src: &[u8], params: &Params) -> Vec<bool> {
+    let want = kept(src, params);
+    let mut mask = Vec::new();
+    for s in video_samples(src) {
+        mask.push(want.contains(&s.pts()));
+    }
+    mask
+}
+
+/// The T.35 payload of each decoded frame: exactly one metadata OBU of type 4, the last of the
+/// frame's metadata.
+fn t35s(frames: &[av1::Frame]) -> Vec<Vec<u8>> {
+    let mut out = Vec::new();
+    for (i, f) in frames.iter().enumerate() {
+        let n = f.metadata.iter().filter(|m| m.metadata_type == 4).count();
+        let last = f.metadata.last().unwrap();
+        assert_eq!((n, last.metadata_type), (1, 4), "frame {i}");
+        out.push(last.payload.clone());
+    }
+    out
+}
+
+/// The RPU of a T.35 payload, parsed.
+fn back(t35: &[u8]) -> Rpu {
+    let (lim, cancel) = (dovi::Limits::default(), AtomicBool::new(false));
+    let p = dovi::av1::rpu_from_t35(t35, &lim, &cancel).unwrap();
+    Rpu::parse(&p, &lim, &cancel).unwrap()
+}
+
+/// The L5 offsets (left, right, top, bottom) of the CM v2.9 DM data of `rpu`.
+fn l5_of(rpu: &Rpu) -> Option<[u16; 4]> {
+    let cm = rpu.vdr_dm_data.as_ref()?.cmv29_metadata.as_ref()?;
+    for b in &cm.ext_metadata_blocks {
+        if let ExtMetadataBlock::Level5(b) = b {
+            let (l, r) = (b.active_area_left_offset, b.active_area_right_offset);
+            let (t, d) = (b.active_area_top_offset, b.active_area_bottom_offset);
+            return Some([l, r, t, d]);
+        }
+    }
+    None
+}
+
+/// `v * to / from`, rounded half up, at most 8191.
+fn half_up(v: u16, to: u32, from: u32) -> u16 {
+    ((2 * u32::from(v) * to + from) / (2 * from)).min(8191) as u16
+}
+
+/// The L5 offsets of `rpu` scaled from the size `from` to `to`, by [`half_up`].
+fn scale_l5(rpu: &mut Rpu, from: (u32, u32), to: (u32, u32)) {
+    let dm = rpu.vdr_dm_data.as_mut().unwrap();
+    for b in &mut dm.cmv29_metadata.as_mut().unwrap().ext_metadata_blocks {
+        if let ExtMetadataBlock::Level5(b) = b {
+            b.active_area_left_offset = half_up(b.active_area_left_offset, to.0, from.0);
+            b.active_area_right_offset = half_up(b.active_area_right_offset, to.0, from.0);
+            b.active_area_top_offset = half_up(b.active_area_top_offset, to.1, from.1);
+            b.active_area_bottom_offset = half_up(b.active_area_bottom_offset, to.1, from.1);
+        }
+    }
+}
+
+/// The T.35 payloads a copy of the Dolby Vision source RPUs `rpus` (presentation order) must
+/// carry, computed here without dovi-rs's rewriter: for each kept frame (`kept`), the source
+/// RPU's bytes as they are; or, when a dropped frame since the last kept one starts a scene, or
+/// `scale` (source size, copy size) is set, the source RPU with `scene_refresh_flag` 1 and the
+/// L5 offsets scaled, written. Also the number of scene cuts moved.
+fn expected(
+    rpus: &[Vec<u8>],
+    kept: &[bool],
+    scale: Option<((u32, u32), (u32, u32))>,
+) -> (Vec<Vec<u8>>, usize) {
+    assert_eq!(rpus.len(), kept.len());
+    let (lim, cancel) = (dovi::Limits::default(), AtomicBool::new(false));
+    let (mut out, mut carry, mut moved) = (Vec::new(), false, 0);
+    for (raw, &keep) in rpus.iter().zip(kept) {
+        let mut rpu = Rpu::parse(raw, &lim, &cancel).unwrap();
+        let dm = rpu.vdr_dm_data.as_mut().unwrap();
+        if !keep {
+            carry |= dm.scene_refresh_flag != 0;
+            continue;
+        }
+        let cut = carry && dm.scene_refresh_flag == 0;
+        carry = false;
+        if cut {
+            dm.scene_refresh_flag = 1;
+            moved += 1;
+        }
+        if let Some((from, to)) = scale {
+            scale_l5(&mut rpu, from, to);
+        }
+        let b = if cut || scale.is_some() {
+            rpu.write(&lim, &cancel).unwrap()
+        } else {
+            raw.clone()
+        };
+        out.push(dovi::av1::t35_from_rpu(&b, &lim, &cancel).unwrap());
+    }
+    (out, moved)
+}
+
+/// The children of the video sample entry of `file`: each one's type and whole extent.
+fn entry_kids(file: &[u8]) -> Vec<(isobmff::FourCc, isobmff::Extent)> {
+    let cancel = AtomicBool::new(false);
+    let lim = isobmff::Limits::default();
+    let m = isobmff::parse_movie(file, &lim, &cancel).unwrap();
+    let entry = m.video_track().unwrap().entries[0].range;
+    isobmff::children(Cursor::new(file), entry, &lim, &cancel).unwrap()
+}
+
+/// The whole `dvvC` of the copy `file`: the entry's second child, straight after the `av1C`.
+fn copy_dvvc(file: &[u8]) -> Vec<u8> {
+    let kids = entry_kids(file);
+    assert_eq!(&kids[0].0.0, b"av1C");
+    assert_eq!(&kids[1].0.0, b"dvvC");
+    bytes(file, kids[1].1).to_vec()
+}
+
+/// The `dvvC` of a copy at Dolby Vision level 1: version 1.0, profile 10, level 1, an RPU and a
+/// base layer, compatibility id 4, then zeros.
+fn dvvc_l1() -> Vec<u8> {
+    let mut b = [&[0, 0, 0, 32][..], b"dvvC", &[1, 0, 0x14, 0x0D, 0x40]].concat();
+    b.resize(32, 0);
+    b
+}
+
+/// The Dolby Vision 8.4 source, every frame kept at its size: every frame of the copy carries
+/// its source RPU byte for byte in the last metadata OBU (T.35), L5 0/0/40/40 included; the
+/// entry has the level 1 `dvvC` straight after the `av1C`.
+#[test]
+fn dolby_vision_84_copy() {
+    let _g = serial();
+    let (frames, _, file) = check("dv84.mp4", (256, 144), 0);
+    assert_eq!(frames.len(), 48);
+    for f in &frames {
+        assert_eq!(f.bit_depth, 10);
+        assert_eq!(f.color.transfer_characteristics, 18);
+    }
+    let rpus = source_rpus(&fixture("dv84.mp4"));
+    let (want, moved) = expected(&rpus, &[true; 48], None);
+    assert_eq!(moved, 0);
+    let got = t35s(&frames);
+    assert_eq!(got, want);
+    let (lim, cancel) = (dovi::Limits::default(), AtomicBool::new(false));
+    for (t, r) in got.iter().zip(&rpus) {
+        // The payload is the source RPU without its `0x19` (and any trailing zero bytes).
+        let unwrapped = dovi::av1::rpu_from_t35(t, &lim, &cancel).unwrap();
+        let end = r.iter().rposition(|&b| b != 0).unwrap() + 1;
+        assert_eq!(unwrapped, r[..end]);
+        assert_eq!(l5_of(&back(t)), Some([0, 0, 40, 40]));
+    }
+    assert_eq!(copy_dvvc(&file), dvvc_l1());
+}
+
+/// The 60 fps Dolby Vision source copied at 30: each kept frame's RPU, with the scene cuts of
+/// the dropped frames moved to the next kept frame. Prints the number of cuts moved.
+#[test]
+fn dolby_vision_decimated() {
+    let _g = serial();
+    let name = "dv84_60.mp4";
+    let (frames, _, file) = check(name, (256, 144), 0);
+    assert_eq!(frames.len(), 24);
+    let src = fixture(name);
+    let mask = kept_mask(&src, &cap360());
+    let (want, moved) = expected(&source_rpus(&src), &mask, None);
+    eprintln!("dolby vision {name}: scene cuts moved {moved}");
+    assert_eq!(t35s(&frames), want);
+    assert_eq!(copy_dvvc(&file), dvvc_l1());
+}
+
+/// The Dolby Vision 8.4 source scaled to 128x72 (kept as `dv84_72.av1.mp4`): L5 0/0/40/40 at
+/// 256x144 becomes 0/0/20/20 on every frame, every other field as the source's.
+#[test]
+fn dolby_vision_scaled() {
+    let _g = serial();
+    let params = Params {
+        short_side_cap: Some(72),
+        ..cap360()
+    };
+    let (frames, _, file) = check_with("dv84.mp4", "dv84_72", &params, (128, 72), 0);
+    assert_eq!(frames.len(), 48);
+    let rpus = source_rpus(&fixture("dv84.mp4"));
+    let (want, _) = expected(&rpus, &[true; 48], Some(((256, 144), (128, 72))));
+    let got = t35s(&frames);
+    assert_eq!(got, want);
+    for t in &got {
+        assert_eq!(l5_of(&back(t)), Some([0, 0, 20, 20]));
+    }
+    assert_eq!(copy_dvvc(&file), dvvc_l1());
+}
+
+/// The Dolby Vision sources the copy refuses: the fixtures (an 8.1 record, an `hev1` entry, a
+/// NAL unit of type 63, an 8-bit base layer) and `dv84.mp4` changed in place (the record, a
+/// second record, sample 5's RPU).
+#[test]
+fn dolby_vision_refused() {
+    let _g = serial();
+    let profile = Unsupported::DolbyVisionProfile;
+    let rpu = Unsupported::DolbyVisionRpu;
+    let refused = |f: &[u8], code: Unsupported, what: &str| {
+        let r = copy(f, &cap360());
+        assert_eq!(r.err(), Some(Error::Unsupported(code)), "{what}");
+    };
+    for (name, code) in [
+        ("dv81.mp4", profile),
+        ("dv84_hev1.mp4", Unsupported::DolbyVision),
+        ("dv84_nal63.mp4", profile),
+        ("dv84_8bit.mp4", profile),
+    ] {
+        refused(&fixture(name), code, name);
+    }
+    let src = fixture("dv84.mp4");
+    // The record (payload after the box's 8-byte header): md_compression 1, the Dolby Vision 2
+    // flag, version 0, and the box renamed `dvcC` (profile 8 goes in a `dvvC`).
+    let (dvvc, _) = entry_child(&src, b"dvvC");
+    for (at, v) in [(12, 0x44), (12, 0x42), (8, 0)] {
+        let mut f = src.clone();
+        f[dvvc + at] = v;
+        refused(&f, profile, &format!("record byte {at}"));
+    }
+    let mut f = src.clone();
+    f[dvvc + 4..dvvc + 8].copy_from_slice(b"dvcC");
+    refused(&f, profile, "dvcC");
+    // Two records: another child of the entry renamed `dvcC`.
+    let kids = entry_kids(&src);
+    let skip = |k: &isobmff::FourCc| matches!(&k.0, b"hvcC" | b"dvvC");
+    let other = kids.iter().find(|(k, _)| !skip(k));
+    let at = other.expect("another entry child").1.offset as usize + 4;
+    let mut f = src.clone();
+    f[at..at + 4].copy_from_slice(b"dvcC");
+    refused(&f, profile, "two records");
+    // Sample 5's RPU: no type 62 left (header 7C to 60), a header of 7C 02, a terminator of
+    // 0x81 instead of 0x80.
+    let samples = video_samples(&src);
+    let (at, n) = rpu_nal(&src, &samples[5]);
+    // The terminator is the last byte that is not zero: zero bytes can follow it.
+    let end = (at..at + n)
+        .rev()
+        .find(|&i| src[i] != 0)
+        .expect("a terminator");
+    assert_eq!(src[end], 0x80);
+    for (i, v) in [(at, 0x60), (at + 1, 0x02), (end, 0x81)] {
+        let mut f = src.clone();
+        f[i] = v;
+        refused(&f, rpu, &format!("rpu byte {i}"));
+    }
 }

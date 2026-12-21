@@ -20,6 +20,7 @@ use isobmff::{
 
 use crate::arith::{floor_div, mul, sub};
 use crate::cap::{self, ByteCap};
+use crate::dolby;
 use crate::rate::{self, Classifier, Keeper};
 use crate::{
     Copied, Error, Head, Keep, Limits, Params, Pre, Unsupported, keep_check, scale, sei, timing,
@@ -82,9 +83,10 @@ const REBUILT: [isobmff::FourCc; 14] = [
     isobmff::FourCc(*b"vmhd"),
 ];
 /// The video sample entry children the copy takes, each at most once (`colr` only `nclx` or
-/// `nclc`, `fiel` only progressive).
-const ENTRY_CHILDREN: [&[u8; 4]; 9] = [
-    b"hvcC", b"colr", b"pasp", b"clap", b"mdcv", b"clli", b"amve", b"btrt", b"fiel",
+/// `nclc`, `fiel` only progressive, `dvcC`/`dvvC` for a Dolby Vision source).
+const ENTRY_CHILDREN: [&[u8; 4]; 11] = [
+    b"hvcC", b"colr", b"pasp", b"clap", b"mdcv", b"clli", b"amve", b"btrt", b"fiel", b"dvcC",
+    b"dvvC",
 ];
 
 const TIMING: Error = Error::Unsupported(Unsupported::Timing("timing"));
@@ -98,6 +100,7 @@ const ENTRY: Error = Error::Unsupported(Unsupported::SampleEntryBox);
 const APERTURE: Error = Error::Unsupported(Unsupported::ApertureBox);
 const CONTAINER: Error = Error::Unsupported(Unsupported::Container);
 const DOLBY: Error = Error::Unsupported(Unsupported::DolbyVision);
+const DOLBY_PROFILE: Error = Error::Unsupported(Unsupported::DolbyVisionProfile);
 const WRITER: Error = Error::Malformed("writer");
 const SAMPLE_BYTES: Error = Error::Malformed("sample bytes");
 
@@ -116,6 +119,9 @@ const SAMPLE_BYTES: Error = Error::Malformed("sample bytes");
 /// places them (`RawHead`); one it cannot place, two `tref` boxes in a track, a `tref` naming a
 /// track the source does not have, or a `meta` whose `iloc` may point at file offsets is
 /// `Container`. A video `tapt` is scaled with the picture.
+///
+/// A Dolby Vision 8.4 source gives an AV1 Dolby Vision 10.4 copy (`docs/pipeline.md`, Dolby
+/// Vision).
 ///
 /// A `q` above 100 or an `r` above 2 is `Invalid("params")` before anything is read.
 ///
@@ -266,6 +272,16 @@ fn encode<R: Read + Seek, W: Write>(
     let kids = isobmff::children(sh, entry.range, &demux, cancel)?;
     check_entry(entry, &kids)?;
     check_tail(&cell, entry, &kids)?;
+    // A Dolby Vision source: an `hvc1` entry with an 8.4 record (`docs/pipeline.md`, Dolby
+    // Vision).
+    let dv = kids.iter().find(|(k, _)| dv_config(k)).copied();
+    if let Some((k, x)) = dv {
+        if &entry.kind.0 != b"hvc1" {
+            return Err(DOLBY);
+        }
+        dolby::config(&read_box(&cell, x)?, k.0, cancel)?;
+    }
+    let dv = dv.is_some();
     let config = entry
         .config()
         .filter(|p| &p.kind.0 == b"hvcC")
@@ -299,7 +315,10 @@ fn encode<R: Read + Seek, W: Write>(
         info.profile_compatibility_flags,
         info.profile_constraint_flags,
     )?;
-    let vui = info.vui.ok_or(COLOUR)?;
+    let vui = info.vui.ok_or(if dv { DOLBY_PROFILE } else { COLOUR })?;
+    if dv {
+        dolby::base(info.bit_depth_luma, info.bit_depth_chroma, &vui)?;
+    }
     if !colour_allowed(&vui) || !colr_matches(entry.video.and_then(|v| v.colr), &vui) {
         return Err(COLOUR);
     }
@@ -378,7 +397,15 @@ fn encode<R: Read + Seek, W: Write>(
         bit_depth: info.bit_depth_luma,
     };
     let seq_level_idx = av1::choose_level(size.0, size.1, &timing, None, &av1_limits)?;
-    let level = cap::Level::av1(seq_level_idx)?;
+    let mut level = cap::Level::av1(seq_level_idx)?;
+    // A Dolby Vision copy: its level by the same rate rule, and the lower of the two caps.
+    let dvvc = if dv {
+        let (l, mbps) = dolby::level(size.0, size.1, ts, keeper.g_min())?;
+        level = level.with_dv(mbps);
+        Some(dolby::dvvc(l, cancel)?)
+    } else {
+        None
+    };
     let bytecap = ByteCap::new(level, size.0, size.1, ts)?;
     // A data run with no rate cap (`knobs` max_bytes `None`) skips `ByteCap` too: its byte check
     // and its two timing checks (av1 refuses the same timing as `InvalidInput`).
@@ -429,7 +456,7 @@ fn encode<R: Read + Seek, W: Write>(
         mdcv: mdcv.as_deref(),
         clli: clli.as_deref(),
         amve: amve.as_deref(),
-        dvvc: None,
+        dvvc: dvvc.as_deref(),
         clap,
         tapt,
     };
@@ -465,7 +492,15 @@ fn encode<R: Read + Seek, W: Write>(
         };
         Some(yuvscale::Scaler::new(&spec, &scale_limits, cancel)?)
     };
-    let bufs = Buffers::new(src_size, size, depth, scaler.is_some(), max_sample)?;
+    let bufs = Buffers::new(src_size, size, depth, scaler.is_some(), max_sample, dv)?;
+    // The RPUs of a Dolby Vision source; L5 follows a size change only (the scaler also runs
+    // for a chroma siting change alone).
+    let scaled = (size != src_size).then_some((src_size, size));
+    let carry = if dv {
+        Some(dolby::Carry::new(vui.video_full_range, scaled)?)
+    } else {
+        None
+    };
 
     // The encoder: one stream for the copy, key and inter frames, at `q - 15r` (the gate retry
     // `r`), under av1's own rate cap of the level's bitrate over 1 s.
@@ -536,6 +571,7 @@ fn encode<R: Read + Seek, W: Write>(
         fragment: 0,
         delta: None,
         outputs: 0,
+        carry,
         cancel,
     };
     frames.next_kept = frames.kept.next_kept()?;
@@ -583,8 +619,9 @@ fn encode<R: Read + Seek, W: Write>(
         }
         let s = s?;
         read_into(&cell, s.range, &mut sample)?;
-        if dolby_nal(&sample, len_size) {
-            return Err(DOLBY);
+        let nal = dolby::rpu_nal(&sample, len_size, dv)?;
+        if let (Some(c), Some(nal)) = (frames.carry.as_mut(), nal) {
+            c.read(s.number, nal, cancel)?;
         }
         // The tag carries the decode number: equal presentation times still have one order.
         dec.push(&sample, s.number, cancel)?;
@@ -600,8 +637,11 @@ fn encode<R: Read + Seek, W: Write>(
             out.push(k)?;
         }
     }
-    // Every sample gives exactly one picture (PicOutputFlag 0 is caught here).
-    if frames.outputs != track.sample_count || frames.timeline.next()?.is_some() {
+    // Every sample gives exactly one picture (PicOutputFlag 0 is caught here), and every RPU
+    // went with its picture. An RPU whose picture is never output is not dropped early: the
+    // output-order check refuses the source before the carry's cap is reached.
+    let held = frames.carry.as_ref().is_some_and(|c| !c.is_empty());
+    if frames.outputs != track.sample_count || frames.timeline.next()?.is_some() || held {
         return Err(OUTPUT_COUNT);
     }
     let (head, body) = out.finish()?;
@@ -721,22 +761,9 @@ fn before(dts: i64, ats: u32, pts: i64, vts: u32) -> bool {
     matches!((a, v), (Some(a), Some(v)) if a < v)
 }
 
-/// A Dolby Vision RPU (NAL 62) or enhancement layer (NAL 63) in a length-prefixed sample: the
-/// first header byte is `0x7c..=0x7f`. A bad length stops the walk; the decoder rejects it.
-fn dolby_nal(mut s: &[u8], len_size: usize) -> bool {
-    while let Some((len, rest)) = s.split_at_checked(len_size) {
-        let n = len.iter().try_fold(0usize, |a, &b| {
-            a.checked_mul(256)?.checked_add(usize::from(b))
-        });
-        let Some((nal, tail)) = n.and_then(|n| rest.split_at_checked(n)) else {
-            return false;
-        };
-        if nal.first().is_some_and(|&b| matches!(b, 0x7c..=0x7f)) {
-            return true;
-        }
-        s = tail;
-    }
-    false
+/// A Dolby Vision configuration record child: `dvcC` or `dvvC`.
+fn dv_config(k: &isobmff::FourCc) -> bool {
+    matches!(&k.0, b"dvcC" | b"dvvC")
 }
 
 /// The `esds` of the `mp4a` entry `b` (one whole box with a 32-bit size), `None` when it is
@@ -819,13 +846,14 @@ fn descriptor(s: &[u8], tag: u8) -> Option<&[u8]> {
     None
 }
 
-/// The sample entry children: the allow-list, each type at most once.
+/// The sample entry children: the allow-list, each type at most once, and at most one Dolby
+/// Vision configuration record (`dvcC` or `dvvC`; two are `DolbyVisionProfile`).
 fn check_entry(
     entry: &isobmff::SampleEntry,
     kids: &[(isobmff::FourCc, Extent)],
 ) -> Result<(), Error> {
-    if kids.iter().any(|(k, _)| matches!(&k.0, b"dvcC" | b"dvvC")) {
-        return Err(DOLBY);
+    if kids.iter().filter(|(k, _)| dv_config(k)).count() > 1 {
+        return Err(Error::Unsupported(Unsupported::DolbyVisionProfile));
     }
     for (i, (k, _)) in kids.iter().enumerate() {
         if !ENTRY_CHILDREN.contains(&&k.0) || kids.iter().take(i).any(|(p, _)| p == k) {
@@ -1152,14 +1180,15 @@ struct Buffers {
 
 impl Buffers {
     /// One source picture (which the decoder hands over), the copy's planes as `u16`, the 8-bit
-    /// scaled planes when 8-bit is scaled, and the largest sample: within 128 MiB, or
-    /// `LimitExceeded`.
+    /// scaled planes when 8-bit is scaled, the largest sample, and for a Dolby Vision source
+    /// (`dv`) its held RPUs and dovi-rs calls: within 128 MiB, or `LimitExceeded`.
     fn new(
         src: (u32, u32),
         dst: (u32, u32),
         depth: u8,
         scaled: bool,
         max_sample: u64,
+        dv: bool,
     ) -> Result<Self, Error> {
         const LIMIT: Error = Error::LimitExceeded;
         let samples = |(w, h): (u32, u32)| -> Result<u64, Error> {
@@ -1179,6 +1208,7 @@ impl Buffers {
             n_dst.checked_mul(2),
             Some(dst8),
             Some(max_sample),
+            Some(if dv { dolby::SHARE as u64 } else { 0 }),
         ]
         .into_iter()
         .try_fold(0u64, |acc, x| acc.checked_add(x?))
@@ -1317,6 +1347,8 @@ struct Frames<'a, R> {
     /// The last kept frame's decode gap, for the last frame.
     delta: Option<u64>,
     outputs: u64,
+    /// The RPUs of a Dolby Vision source.
+    carry: Option<dolby::Carry>,
     cancel: &'a AtomicBool,
 }
 
@@ -1340,9 +1372,13 @@ impl<R: Read + Seek> Frames<'_, R> {
         if colour_key(&vui) != colour_key(&self.vui) {
             return Err(COLOUR);
         }
-        let (md, changed) = self.sei.update(&pic.sei)?;
+        let (mut md, changed) = self.sei.update(&pic.sei)?;
         check_hdr_boxes(&pic.sei, self.mdcv, self.clli)?;
         self.persist_changed |= changed;
+        // The RPU, kept or dropped; a kept frame's T.35 metadata OBU comes last.
+        if let Some(c) = &mut self.carry {
+            md.extend(c.frame(tag, keep, self.cancel)?);
+        }
         if !keep {
             return Ok(None);
         }
@@ -1933,18 +1969,6 @@ mod tests {
         assert!(before(-1024, 48_000, 0, 600));
     }
 
-    #[test]
-    fn dolby_nals() {
-        // 4-byte lengths: a slice (type 1, 0x02) then an RPU (type 62, 0x7c).
-        let s = [0, 0, 0, 2, 0x02, 0x01, 0, 0, 0, 2, 0x7c, 0x01];
-        assert!(dolby_nal(&s, 4));
-        assert!(!dolby_nal(s.get(..6).unwrap_or(&[]), 4));
-        // 2-byte lengths: an empty NAL, then an EL NAL (type 63, 0x7e).
-        assert!(dolby_nal(&[0, 0, 0, 2, 0x7e, 0x01], 2));
-        // A length beyond the data stops the walk.
-        assert!(!dolby_nal(&[0, 9, 0x7c, 0x01], 2));
-    }
-
     /// A descriptor of tag `tag` with a 1-byte size.
     fn desc(tag: u8, payload: &[u8]) -> Vec<u8> {
         [&[tag, payload.len() as u8][..], payload].concat()
@@ -2044,15 +2068,23 @@ mod tests {
     #[test]
     fn frame_budget() {
         // 4K 10-bit to 1080p: well within 128 MiB.
-        assert!(Buffers::new((3840, 2160), (1920, 1080), 10, true, 8 << 20).is_ok());
-        // 4096x2176, the largest picture of HEVC level 5.1, uncapped: 10-bit as it is, 8-bit
-        // through the scaler for a chroma siting change.
+        assert!(Buffers::new((3840, 2160), (1920, 1080), 10, true, 8 << 20, false).is_ok());
+        // 4096x2176, the largest picture of HEVC level 5.1, uncapped: 10-bit as it is (a Dolby
+        // Vision source too), 8-bit through the scaler for a chroma siting change.
         let big = (4096, 2176);
-        assert!(Buffers::new(big, big, 10, false, 8 << 20).is_ok());
-        assert!(Buffers::new(big, big, 8, true, 8 << 20).is_ok());
+        assert!(Buffers::new(big, big, 10, false, 8 << 20, false).is_ok());
+        assert!(Buffers::new(big, big, 10, false, 8 << 20, true).is_ok());
+        assert!(Buffers::new(big, big, 8, true, 8 << 20, false).is_ok());
         // The largest sample alone over the share.
         assert!(matches!(
-            Buffers::new((64, 64), (64, 64), 8, false, 128 << 20),
+            Buffers::new((64, 64), (64, 64), 8, false, 128 << 20, false),
+            Err(Error::LimitExceeded)
+        ));
+        // 96 MiB of sample fits, and with a Dolby Vision source's RPUs does not.
+        let small = (64, 64);
+        assert!(Buffers::new(small, small, 8, false, 96 << 20, false).is_ok());
+        assert!(matches!(
+            Buffers::new(small, small, 8, false, 96 << 20, true),
             Err(Error::LimitExceeded)
         ));
     }

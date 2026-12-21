@@ -103,8 +103,80 @@ RUN mkdir /report \
          || { cat /report/score.txt; exit 1; }; } \
     && rm -rf /work/frames
 
+# FFmpeg 9.1 from the release tarball, checked by SHA-256, with Debian bookworm's libdav1d (1.0.0).
+# CI only: ffprobe shows the Dolby Vision side data of a source and of its copy. The build is
+# minimal (--disable-everything, then the mov demuxer and the two decoders it needs). Debian's own
+# FFmpeg (5.1.3) is not installed.
+FROM rust:1.99.1-bookworm AS ffmpeg
+RUN apt-get update && apt-get install -y --no-install-recommends \
+      nasm pkg-config xz-utils "libdav1d-dev=1.0.0-2*" \
+    && rm -rf /var/lib/apt/lists/*
+RUN set -eu; \
+    cd /tmp; \
+    curl -fsSL -o ffmpeg-9.1.tar.xz https://ffmpeg.org/releases/ffmpeg-9.1.tar.xz; \
+    echo "1a4d394ae63d190a526cd052eb4415c156b5c5e2df37efab41a7de0b8fde2433  ffmpeg-9.1.tar.xz" \
+      | sha256sum -c -; \
+    tar -xJf ffmpeg-9.1.tar.xz; \
+    cd ffmpeg-9.1; \
+    ./configure --prefix=/opt/ffmpeg --disable-everything --disable-autodetect --disable-network \
+      --disable-doc --disable-debug --disable-ffplay --enable-libdav1d --enable-protocol=file \
+      --enable-demuxer=mov --enable-parser=hevc,av1 --enable-decoder=hevc,libdav1d; \
+    make -j"$(nproc)"; \
+    make install; \
+    cd /; rm -rf /tmp/ffmpeg-9.1 /tmp/ffmpeg-9.1.tar.xz
+
+# The Dolby Vision copies read with FFmpeg 9.1 (.github/ci/dovi.sh): the dvvC of each copy, one
+# metadata block on every frame with the CRC of every RPU checked, and every printed field equal
+# to the source's (the scene flag with the dropped frames' flags carried). A mismatch fails the
+# build; the report is the build output (target quality-report). The libdav1d runtime is the
+# Debian version the FFmpeg stage links.
+FROM rust:1.99.1-bookworm AS dovi-oracle
+RUN apt-get update && apt-get install -y --no-install-recommends "libdav1d6=1.0.0-2*" \
+    && rm -rf /var/lib/apt/lists/*
+COPY --from=ffmpeg /opt/ffmpeg /opt/ffmpeg
+ENV PATH=/opt/ffmpeg/bin:$PATH
+RUN ffprobe -hide_banner -version | head -n 1
+COPY --from=fixtures /fixtures /fixtures
+COPY --from=pipeline /out /out
+COPY .github/ci/dovi.sh /work/dovi.sh
+RUN mkdir /report \
+    && { sh /work/dovi.sh /fixtures /out > /report/dovi.txt \
+         || { cat /report/dovi.txt; exit 1; }; }
+
+# vidgate-rs at 57646154930 (public, MIT), built with its own Cargo.lock and one example
+# (.github/ci/vidgate_check.rs): CI only, no Cargo dependency of this crate. The clone is checked
+# against the full commit id.
+FROM rust:1.99.1-bookworm AS vidgate
+RUN git clone -q https://github.com/dobbo-ca/vidgate-rs.git /vidgate \
+    && git -C /vidgate checkout -q 57646154930920e3d2ac96ebd5f7634dcd0b8d5e \
+    && test "$(git -C /vidgate rev-parse HEAD)" = 57646154930920e3d2ac96ebd5f7634dcd0b8d5e
+WORKDIR /vidgate
+RUN cargo fetch --locked
+COPY .github/ci/vidgate_check.rs /vidgate/examples/vidcopy_check.rs
+RUN --mount=type=cache,id=vidcopy-vidgate-target,sharing=locked,target=/vidgate/target \
+    touch src/lib.rs examples/vidcopy_check.rs \
+    && cargo build --release --locked --offline --example vidcopy_check \
+    && cp target/release/examples/vidcopy_check /usr/local/bin/vidcopy_check
+
+# vidgate's AV1 check on every Dolby Vision copy the pipeline tests kept: each must pass (T.35
+# metadata, dvvC and DV level included). The 128x72 copy is below the score floors at q75, so
+# for it only reference.ssimulacra2 may fail. The record of each copy is the report.
+FROM debian:12.0-slim AS dv-gate
+COPY --from=vidgate /usr/local/bin/vidcopy_check /usr/local/bin/vidcopy_check
+COPY --from=fixtures /fixtures /fixtures
+COPY --from=pipeline /out /out
+RUN mkdir /report \
+    && for c in "dv84.mp4 dv84.av1.mp4 360" "dv84_60.mp4 dv84_60.av1.mp4 360" \
+                "dv84.mp4 dv84_72.av1.mp4 72 score-floor-waived"; do \
+         set -- $c; \
+         vidcopy_check "/fixtures/$1" "/out/$2" "$3" ${4:+"$4"} >> /report/gate.txt \
+           || { cat /report/gate.txt; exit 1; }; \
+       done
+
 # The report, and for the macos job the AAC sources and every kept copy (VIDCOPY_OUT).
 FROM scratch AS quality-report
 COPY --from=quality /report /
+COPY --from=dovi-oracle /report/dovi.txt /dovi.txt
+COPY --from=dv-gate /report/gate.txt /gate.txt
 COPY --from=pipeline /out /macos/
 COPY --from=fixtures /fixtures/m4a_full.mp4 /fixtures/aac_v1.mov /fixtures/aac_late.mov /macos/

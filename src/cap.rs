@@ -23,8 +23,8 @@ const WINDOW_CAP: usize = 301;
 /// The numbers of the chosen AV1 level (Main tier).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Level {
-    /// The bitrate cap in kbps (1000 bits per second): `MainMbps` x 1000 (1500 at 2.0), or for
-    /// a Dolby Vision source the lower of that and the DV level's main-tier limit.
+    /// The bitrate cap in kbps (1000 bits per second): `MainMbps` x 1000 (1500 at 2.0);
+    /// [`Level::with_dv`] lowers it for a Dolby Vision source.
     pub cap_kbps: u32,
     /// `MainCR`: 2 up to 3.1, 4 at 4.x.
     pub main_cr: u32,
@@ -53,6 +53,15 @@ impl Level {
             main_cr,
             max_display_rate,
         })
+    }
+
+    /// This level with its cap lowered to a Dolby Vision level's main-tier rate `dv_mbps` (Mbps)
+    /// when that is lower: the cap of a copy of a Dolby Vision source.
+    pub fn with_dv(self, dv_mbps: u32) -> Self {
+        Self {
+            cap_kbps: self.cap_kbps.min(dv_mbps.saturating_mul(1000)),
+            ..self
+        }
     }
 }
 
@@ -216,6 +225,26 @@ mod tests {
         assert!(230_400 * 60 > Level::av1(1).unwrap().max_display_rate);
         assert!(230_400 * 60 <= Level::av1(4).unwrap().max_display_rate);
         assert!(2_073_600 * 60 <= Level::av1(9).unwrap().max_display_rate);
+    }
+
+    #[test]
+    fn dv_cap() {
+        // AV1 5.0 (30 Mbps, beyond what `Level::av1` gives today) against DV level 04 (20): the
+        // DV cap binds and nothing else changes.
+        let l50 = Level {
+            cap_kbps: 30_000,
+            main_cr: 4,
+            max_display_rate: 267_386_880,
+        };
+        let want = Level {
+            cap_kbps: 20_000,
+            ..l50
+        };
+        assert_eq!(l50.with_dv(20), want);
+        // AV1 4.1 against DV 06 (25): the AV1 cap stays; so does any cap against `u32::MAX`.
+        let l41 = Level::av1(9).unwrap();
+        assert_eq!(l41.with_dv(25), l41);
+        assert_eq!(l41.with_dv(u32::MAX), l41);
     }
 
     #[test]

@@ -50,12 +50,12 @@ its fixture stage needs these exact versions too: the Debian packages above and 
 | `pq_boxes.mov` | `pq_sei.mov` with the same values in the entry's `mdcv` and `clli` | the same; the copy's `mdcv` and `clli` equal the source's |
 | `pq_mdcv_differ.mov` | `pq_sei.mov` with an `mdcv` whose minimum luminance is 51 (SEI: 50) and an equal `clli` | `Colour` |
 | `pq_boxes_differ.mov` | `pq_sei.mov` with a `clli` whose MaxFALL is 401 (SEI: 400) | `Colour` |
-| `dv84.mp4` | Dolby Vision 8.4: 256x144 at 24, 48 frames, 10-bit HLG BT.2020 (codes 9, 18, 9), closed GOP of 24, no B-frames, one RPU (NAL 62) per frame from dovi_tool `generate` (dovi-rs `p84.json`: L5 0/0/40/40, L6, four shots of L1, L2 and L8 and two frame edits) and `inject-rpu`; MP4 with an `hvc1` entry, `hvcC` and `dvvC` 8.4 (below) | no Rust test yet |
-| `dv84_60.mp4` | the same at 60 (0.8 s) | no Rust test yet (a decimated copy) |
-| `dv81.mp4` | `dv84.mp4`'s stream with a `dvvC` of 8.1 (compatibility id 1) | no Rust test yet (refused) |
-| `dv84_hev1.mp4` | `dv84.mp4` in a `hev1` entry | no Rust test yet (refused) |
-| `dv84_nal63.mp4` | `dv84.mp4` with a NAL unit of type 63 (`7E 01 80`) in the last sample | no Rust test yet (refused) |
-| `dv84_8bit.mp4` | `dv84.mp4`'s recipe with an 8-bit (Main) base layer, same RPUs and `dvvC` 8.4 | no Rust test yet (refused) |
+| `dv84.mp4` | Dolby Vision 8.4: 256x144 at 24, 48 frames, 10-bit HLG BT.2020 (codes 9, 18, 9), closed GOP of 24, no B-frames, one RPU (NAL 62) per frame from dovi_tool `generate` (dovi-rs `p84.json`: L5 0/0/40/40, L6, four shots of L1, L2 and L8 and two frame edits) and `inject-rpu`; MP4 with an `hvc1` entry, `hvcC` and `dvvC` 8.4 (below) | `dolby_vision_84_copy`, `dolby_vision_scaled`, `dolby_vision_refused` (mutated) |
+| `dv84_60.mp4` | the same at 60 (0.8 s) | `dolby_vision_decimated` |
+| `dv81.mp4` | `dv84.mp4`'s stream with a `dvvC` of 8.1 (compatibility id 1) | `dolby_vision_refused` |
+| `dv84_hev1.mp4` | `dv84.mp4` in a `hev1` entry | `dolby_vision_refused` |
+| `dv84_nal63.mp4` | `dv84.mp4` with a NAL unit of type 63 (`7E 01 80`) in the last sample | `dolby_vision_refused` |
+| `dv84_8bit.mp4` | `dv84.mp4`'s recipe with an 8-bit (Main) base layer, same RPUs and `dvvC` 8.4 | `dolby_vision_refused` |
 
 ffmpeg 5.1.3's MOV muxer writes `mdcv` and `clli` only from the input stream's side data, and
 no encoder sets it. So `hdr_boxes.mov` and the `pq_boxes` files are muxed twice: the x265 output with a top-level `mdcv`
@@ -137,6 +137,16 @@ forced while the references are held, inside the 160 MiB encode share; the test 
 `2184x1080 video encode: peak heap <B> B, samples [<B>, ...] B`. A copy of `unspec.mov` at gate
 retry 1 and 2 has every frame's `base_q_idx` at `q - 15r`, 15 or 30 below it, and at least one
 at `q - 15r`.
+The Dolby Vision copies (`dolby_vision_*`) read each source sample's RPU NAL unit with isobmff and
+dovi-rs, apply the same scene-cut move and L5 scaling by hand, and check every kept frame's last
+metadata OBU: one type 4 per frame, equal to the expected T.35 bytes, and unwrapped equal to the
+expected RPU. `dv84.mp4` copies at 256x144 (48 frames, 10-bit, transfer 18, L5 0/0/40/40);
+`dv84_60.mp4` decimates to 24 frames (the moved cuts are printed); a 72-pixel cap scales to
+128x72 with L5 0/0/20/20. Each copy's `av01` entry holds `av1C` then the level 1 `dvvC`.
+`dv81.mp4`, `dv84_nal63.mp4` and `dv84_8bit.mp4` are `DolbyVisionProfile`, `dv84_hev1.mp4` is
+`DolbyVision`; `dv84.mp4` with its `dvvC` changed (`dv_md_compression` 1, the Dolby Vision 2 flag,
+version 0, the box renamed `dvcC`) or a second record is `DolbyVisionProfile`, and with the RPU
+of sample index 5 changed (NAL header `60`, second byte `02`, last byte `81`) `DolbyVisionRpu`.
 More fixture checks follow. A 147 prefix SEI added to the second sample of `unspec.mov` makes
 that picture a key frame, and every frame from it on carries the private metadata.
 `m4_8s.mov` retimed to 50 fps (kept at 25) has 240 frames in 5 fragments, a key frame exactly
@@ -234,7 +244,19 @@ information only: no score fails the job, only a measurement that cannot run.
 | `tkhd_and_clap_scaling` | `src/pipeline.rs` | 16.16 sizes scaled half up; `clap` scaled exactly and reduced; overflow is `ApertureBox` |
 | `fragment_cuts` | `src/pipeline.rs` | cuts every 2 s counted from the first kept `pts`, a negative one included; an audio decode time before a video `pts` across timescales, equal is not before |
 | `meta_iloc_file_offsets` | `src/pipeline.rs` | a top-level `meta` whose `iloc` (version 1) has an extent of construction method 0 is `Container`; method 1, and a top-level `udta`, pass the raw-box rules (the 40-sample test file appended with the box) |
-| `frame_budget` | `src/pipeline.rs` | 4K 10-bit to 1080p and 4096x2176 to the same size (10-bit not scaled, 8-bit scaled) fit the frame share with an 8 MiB sample; a sample alone over it is `LimitExceeded` |
+| `frame_budget` | `src/pipeline.rs` | 4K 10-bit to 1080p and 4096x2176 to the same size (10-bit not scaled, 8-bit scaled) fit the frame share with an 8 MiB sample, 10-bit 4096x2176 also with a Dolby Vision source; a sample alone over it is `LimitExceeded`; a 96 MiB sample fits without Dolby Vision and not with it |
+| `dv_cap` | `src/cap.rs` | `Level::with_dv`: AV1 5.0 with 20 Mbps caps at 20,000 kbps, the other fields unchanged; a cap already lower, and `u32::MAX` Mbps, change nothing |
+| `config_records` | `src/dolby.rs` | the 8.4 record passes in `dvvC`; in `dvcC`, compatibility id 1, `dv_md_compression` 1, the Dolby Vision 2 flag, version 0, an enhancement layer, a 33-byte box and a `largesize` box are `DolbyVisionProfile`; cancel is `Cancelled` |
+| `base_layer` | `src/dolby.rs` | 10-bit with codes 9, 18, 9 passes; another depth or code is `DolbyVisionProfile` |
+| `dv_levels` | `src/dolby.rs` | the level and main-tier rate at 24, 30, just over 30 and 60 frames a second, one frame, a gap past `u32::MAX`; wider than 3840 and a zero gap are `LevelLimit` |
+| `dvvc_bytes` | `src/dolby.rs` | the whole 32-byte level 1 box, the level 9 and level 4 bytes; cancel is `Cancelled` |
+| `rpu_nals` | `src/dolby.rs` | without a record, NAL 62 or 63 is `DolbyVision`; with one, 63 is `DolbyVisionProfile`, none or two 62 are `DolbyVisionRpu`; a bad length stops the walk; a `7D 01 19` unit (type 62 of another layer) is returned and `take` refuses it as `DolbyVisionRpu` |
+| `take_rules` | `src/dolby.rs` | a profile 8 RPU passes; a full-range mismatch, more than one partition, a scene flag above 1, a bad header or terminator are `DolbyVisionRpu`; reuse of the previous RPU is `DolbyVisionRpuRef`; profile 5 is `DolbyVisionProfile`; a NAL unit over 64 KiB and a body of 513 bytes are `DolbyVisionRpuSize`, 512 bytes and trailing zeros pass |
+| `carry_cap` | `src/dolby.rs` | 32 held RPUs pass, the 33rd is `LimitExceeded`, one more passes once a frame leaves |
+| `carry_rewrite` | `src/dolby.rs` | kept frames carry the source RPU's T.35 bytes (trailing zeros gone, L5 kept); a cut on a dropped frame moves to the next kept one; moved onto a frame without DM data is `DolbyVisionRpu`; 64x48 to 32x24 halves L5 |
+| `attach_size` | `src/dolby.rs` | a 512-byte body attaches, 513 is `DolbyVisionRpuSize` |
+| `t35_vector` | `src/dolby.rs` | a 20-byte T.35 payload worked by hand (the same vector as vidgate-rs) |
+| `dovi_errors` | `src/dolby.rs` | the dovi-rs error table of [pipeline.md](pipeline.md), for the record and for an RPU |
 | `scale_budget` | `src/pipeline.rs` | 4096x2176 10-bit to the same size with the chroma siting changed on both axes fits the scale share (it needs 4,519,216 bytes); flat planes stay flat |
 | `shared_interleave` | `src/pipeline.rs` | two walks and sample reads on one shared reader match separate readers (a 40-sample fragmented file from the isobmff writer) |
 | `timeline_matches_plan` | `src/pipeline.rs` | the walk C keep or drop timeline equals `rate::plan` |
