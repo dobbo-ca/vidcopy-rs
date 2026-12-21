@@ -140,14 +140,18 @@ returned at once (no delay, no flush). It is made once per call with:
   encoder.
 - `speed`: `Speed::Fast` (from 2026-12-19, `Default` before).
 - `timing`: the `VideoTiming` the level was chosen with (step 4); every kept `pts` holds to it.
-- `key_interval`: 60, the interval av1-rs's own video benches use.
+- `key_interval`: 60, the interval av1-rs's own video benches use. A copy from 50 to 60 fps
+  (only with the full-frame-rate opt-in; the default plan decimates to 30 or less) uses its 2 s
+  fragment's frame count, `ceil(2n/d)` for the rate `n/d`: 100 to 120, under the order hint's
+  128, so no key frame falls inside a fragment.
 - `rate_cap`: the level's bitrate over 1 s, `max_bytes = cap_kbps * 125` and `window = ts`
   (docs/cap.md).
 
 Each kept frame goes in with its `pts` minus `p0` (so the encoder's clock starts at 0) and its
 metadata OBUs. It is a key frame when it is the first, when it starts a fragment, when a
 persisting SEI message changed since the last kept frame (dropped pictures included; SEI,
-below), or when 60 frames have passed since the last key frame. Every 2 s fragment so starts
+below), or when the key interval (60 frames; 100 or 120 for a 50 to 60 fps copy) has passed
+since the last key frame. Every 2 s fragment so starts
 with a key frame; at 30 fps and below the interval falls inside a fragment only on a clock a
 little fast. Only a key frame's unit carries the sequence header; it is the same on every key
 frame and is the one in the `av1C`.

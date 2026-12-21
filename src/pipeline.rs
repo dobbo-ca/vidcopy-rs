@@ -42,6 +42,22 @@ const TOTAL: usize = 768 * MIB;
 /// frame inside a fragment only above about 30 fps.
 const KEY_INTERVAL: u32 = 60;
 
+/// The key interval of a copy at the rate `(n, d)` frames per second, `None` when it is not known.
+/// A copy from 50 to 60 fps keeps one fragment's frames, `ceil(2 n / d)` (100 to 120, under the 7
+/// bit order hint's 128), between key frames, so the interval adds none inside a fragment. Any
+/// other rate keeps [`KEY_INTERVAL`].
+fn key_interval(rate: Option<(u32, u32)>) -> u32 {
+    let Some((n, d)) = rate else {
+        return KEY_INTERVAL;
+    };
+    let (n, d) = (u64::from(n), u64::from(d));
+    if d > 0 && (d * 50..=d * 60).contains(&n) {
+        u32::try_from((n * 2).div_ceil(d)).unwrap_or(KEY_INTERVAL)
+    } else {
+        KEY_INTERVAL
+    }
+}
+
 /// The most bytes of raw metadata boxes a source may have.
 const RAW_CAP: u64 = 16 << 20;
 /// The largest single box vidcopy reads whole: the headers, `hvcC`, `pasp`, `mdcv`, `clli`,
@@ -326,7 +342,13 @@ fn encode<R: Read + Seek, W: Write>(
     }
     let p_end = p_end?;
     let p0 = first.ok_or(Error::Unsupported(Unsupported::VideoTrackCount))?;
-    let target = rate::target(classifier.finish()?, params.full_frame_rate);
+    let class = classifier.finish()?;
+    let target = rate::target(class, params.full_frame_rate);
+    let copy_rate = match (target, class) {
+        (Some(t), _) => Some(t),
+        (None, rate::RateClass::Cfr { sn, sd }) => Some((sn, sd)),
+        (None, _) => None,
+    };
 
     // Walk B: the kept frames, their smallest gap and the most of them in one second.
     let mut keeper = Keeper::new(ts, target, params.full_frame_rate)?;
@@ -473,7 +495,7 @@ fn encode<R: Read + Seek, W: Write>(
         quality: u8::try_from(quality).unwrap_or(0),
         speed,
         timing,
-        key_interval: KEY_INTERVAL,
+        key_interval: key_interval(copy_rate),
         rate_cap: max_bytes.map(|max_bytes| av1::RateCap {
             max_bytes,
             window: u64::from(ts),
@@ -1301,7 +1323,7 @@ impl<R: Read + Seek> Frames<'_, R> {
     /// One output picture: the order, format, colour and SEI checks, then for a kept frame the
     /// scale, the encode and the byte check. A kept frame is a key frame when it starts a
     /// fragment, when a persisting SEI message changed since the last kept frame, or when the
-    /// encoder's 60-frame key interval since the last key frame is reached.
+    /// encoder's key interval since the last key frame is reached.
     fn picture(&mut self, tag: u64, pic: &hevc::Picture) -> Result<Option<Kept>, Error> {
         let (pts, keep) = self.timeline.pair(tag)?;
         self.outputs = self.outputs.checked_add(1).ok_or(OUTPUT_COUNT)?;
@@ -1609,6 +1631,19 @@ impl<W: Write> Write for Counting<W> {
 mod tests {
     use super::*;
     use std::io::Cursor;
+
+    #[test]
+    fn key_interval_by_rate() {
+        assert_eq!(key_interval(None), 60);
+        assert_eq!(key_interval(Some((24, 1))), 60);
+        assert_eq!(key_interval(Some((30, 1))), 60);
+        assert_eq!(key_interval(Some((30000, 1001))), 60);
+        assert_eq!(key_interval(Some((50, 1))), 100);
+        assert_eq!(key_interval(Some((60000, 1001))), 120);
+        assert_eq!(key_interval(Some((60, 1))), 120);
+        assert_eq!(key_interval(Some((120, 1))), 60);
+        assert_eq!(key_interval(Some((1, 0))), 60);
+    }
 
     #[test]
     fn budget_edge() {
