@@ -143,13 +143,13 @@ RUN mkdir /report \
     && { sh /work/dovi.sh /fixtures /out > /report/dovi.txt \
          || { cat /report/dovi.txt; exit 1; }; }
 
-# vidgate-rs at 57646154930 (public, MIT), built with its own Cargo.lock and one example
+# vidgate-rs at 761e890f7f3 (public, MIT), built with its own Cargo.lock and one example
 # (.github/ci/vidgate_check.rs): CI only, no Cargo dependency of this crate. The clone is checked
 # against the full commit id.
 FROM rust:1.99.1-bookworm AS vidgate
 RUN git clone -q https://github.com/dobbo-ca/vidgate-rs.git /vidgate \
-    && git -C /vidgate checkout -q 57646154930920e3d2ac96ebd5f7634dcd0b8d5e \
-    && test "$(git -C /vidgate rev-parse HEAD)" = 57646154930920e3d2ac96ebd5f7634dcd0b8d5e
+    && git -C /vidgate checkout -q 761e890f7f331dbc62de9600d2b59e02be959010 \
+    && test "$(git -C /vidgate rev-parse HEAD)" = 761e890f7f331dbc62de9600d2b59e02be959010
 WORKDIR /vidgate
 RUN cargo fetch --locked
 COPY .github/ci/vidgate_check.rs /vidgate/examples/vidcopy_check.rs
@@ -167,7 +167,8 @@ COPY --from=fixtures /fixtures /fixtures
 COPY --from=pipeline /out /out
 RUN mkdir /report \
     && for c in "dv84.mp4 dv84.av1.mp4 360" "dv84_60.mp4 dv84_60.av1.mp4 360" \
-                "dv84.mp4 dv84_72.av1.mp4 72 score-floor-waived"; do \
+                "dv84.mp4 dv84_72.av1.mp4 72 score-floor-waived" \
+                "dv84.mp4 dv84_h1.av1.mp4 360"; do \
          set -- $c; \
          vidcopy_check "/fixtures/$1" "/out/$2" "$3" ${4:+"$4"} >> /report/gate.txt \
            || { cat /report/gate.txt; exit 1; }; \

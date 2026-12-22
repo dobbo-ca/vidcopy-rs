@@ -14,7 +14,7 @@ isobmff = { git = "https://github.com/dobbo-ca/isobmff-rs", rev = "9f8248ccb47f7
 hevc = { git = "https://github.com/dobbo-ca/hevc-rs", rev = "c148cdc2f5e2b50044946fe36dcd9cbb177e1d16" }
 # `unstable-video`: the video encoder (key and inter frames), whose API may change in any av1
 # release; the rev pin holds it.
-av1 = { git = "https://github.com/dobbo-ca/av1-rs", rev = "f8b28299b9b557c2e1ff4a9aa4de7dabc3636b30", features = ["unstable-video"] }
+av1 = { git = "https://github.com/dobbo-ca/av1-rs", rev = "684dd201cc234c5d821a27e2b8a46f940c995efc", features = ["unstable-video"] }
 yuvscale = { git = "https://github.com/dobbo-ca/yuvscale-rs", rev = "06ed23623b91c7b71d3557f8c15af8a565249d81" }
 # Dolby Vision RPU, dvvC and T.35 carriage; the same rev as vidgate's.
 dovi = { git = "https://github.com/dobbo-ca/dovi-rs", rev = "3fe7e1ea96471beadb1f91366925cf329c15425a" }
