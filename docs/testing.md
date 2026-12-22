@@ -143,11 +143,12 @@ hierarchy depth; the copy's own depth is 0) runs the depth 1 tests: `depth1_dolb
 the unit that shows it, equal to the depth 0 copy's; kept as `dv84_h1.av1.mp4`, which
 `.github/ci/dovi.sh` checks again with FFmpeg and libdav1d: one Dolby Vision block per frame,
 equal to the source's) and `depth1_key_boundaries_and_level` (`m4_8s.mov`, 240 frames, 4
-fragments, `av1C` level 4; kept as `m4_8s_h1.av1.mp4`). Both go through `check_depth1`: one
-sample per kept frame at its source time, a key frame at every fragment start, each sample a
+fragments, `av1C` `seq_level_idx` 4, level 3.0; kept as `m4_8s_h1.av1.mp4`). Both go
+through `check_depth1`: one sample per kept frame at its source time, a key frame at every
+fragment start, each sample a
 key frame (`0x0240_0000`), a group of a hidden and a shown frame (`0x0141_0000`) followed by
 its `show_existing_frame` unit (`0x0181_0000`), or one shown inter frame (`0x0141_0000`); one
-decoded frame per sample; the frames decoded (`show_existing_frame` excluded) equal the kept
+shown frame per sample; the frames decoded (`show_existing_frame` excluded) equal the kept
 frames. The `pipeline.rs` unit test `levels_at_depth` pins the levels at depth 0 and 1
 (1080p30 8 and 9, 1080p60 9 and 9, 640x360 at 30: 1 and 4) and the 12 Mbps cap of level 8; the
 `cap.rs` test `decoded_frames_scale_the_ratio_bound` the rule 3 bound for 2 and 0 decoded frames.

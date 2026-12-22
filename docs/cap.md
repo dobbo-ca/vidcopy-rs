@@ -25,8 +25,7 @@ compressed-size bound in two places:
   (`MaxDisplayRate`).
 - The copy's coded size `W x H` and the timescale `ts`.
 - Per unit (one per kept frame), in increasing `pts`: its `pts`, its planned decode gap `Δ_t` from
-  the timestamp
-  pass (the last frame uses the previous gap; `None` when only one frame is kept), the sample
+  the timestamp pass (the last frame uses the previous gap; `None` when only one frame is kept), the sample
   bytes `B_f` (every OBU) and the frame OBU bytes (frame, frame header, metadata, tile group):
   the sample less the sequence header on a key frame, the whole sample on an inter frame.
 

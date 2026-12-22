@@ -1188,8 +1188,8 @@ fn depth1_dolby_vision() {
     assert_eq!(copy_dvvc(&file), dvvc_l1());
 }
 
-/// `m4_8s.mov` at depth 1: 240 frames in 4 fragments at level 4.0 (the depth lifts 640x360 at 30
-/// fps from 2.1 to 4.0, `levels_at_depth`). The frame held when a fragment's key frame comes is
+/// `m4_8s.mov` at depth 1: 240 frames in 4 fragments at level 3.0 (the depth lifts 640x360 at 30
+/// fps from 2.1 to 3.0, `levels_at_depth`). The frame held when a fragment's key frame comes is
 /// coded alone, first: no group is left open before a key frame, and a lone frame comes out.
 #[test]
 fn depth1_key_boundaries_and_level() {
