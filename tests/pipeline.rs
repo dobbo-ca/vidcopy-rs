@@ -17,7 +17,7 @@ use dovi::rpu::Rpu;
 use dovi::rpu::ext::ExtMetadataBlock;
 use vidcopy::{
     Error, Keep, KeepStage, Limits, Params, Pre, Unsupported, encode_av1, encode_av1_capped,
-    encode_av1_unchecked, encode_av1_with, rate,
+    encode_av1_depth, encode_av1_unchecked, encode_av1_with, rate,
 };
 
 /// The heap in use and its peak, in bytes.
@@ -1065,6 +1065,142 @@ fn moofs(file: &[u8]) -> Vec<u64> {
     out
 }
 
+/// The shown frames, the kind of each sample and the copy of a depth 1 copy.
+type Depth1 = (Vec<av1::Frame>, Vec<Kind>, Vec<u8>);
+
+/// What a sample of a depth 1 copy holds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Kind {
+    /// A key frame.
+    Key,
+    /// A hidden frame, then a shown one (unit A); the next sample is a `Show`.
+    Group,
+    /// A `show_existing_frame` of the hidden frame (unit B).
+    Show,
+    /// One shown inter frame: the frame held when a key frame or the end came.
+    Lone,
+}
+
+/// Copies `name` at depth 1 (`encode_av1_depth`) and checks the units as samples: the `av1C`
+/// level `level`; one sample per kept frame, at its source time; every fragment starts with a
+/// key frame; each sample's kind, flags and shown frame; every kept frame decoded once. Returns
+/// the shown frames, the kind of each sample and the copy, kept as `<stem>.av1.mp4`.
+fn check_depth1(name: &str, stem: &str, size: (u32, u32), level: u8) -> Depth1 {
+    let src = fixture(name);
+    let params = cap360();
+    let want = kept(&src, &params);
+    let mut body = Vec::new();
+    let c = encode_av1_depth(
+        Cursor::new(&src),
+        &mut body,
+        &params,
+        &Limits::default(),
+        &AtomicBool::new(false),
+        1,
+    )
+    .unwrap();
+    let file = [c.head, body].concat();
+    let cancel = AtomicBool::new(false);
+    let lim = isobmff::Limits::default();
+    let movie = isobmff::parse_movie(&file, &lim, &cancel).unwrap();
+    let t = movie.video_track().unwrap();
+    let av1c = t.entries[0].config().unwrap().range;
+    assert_eq!(
+        file[av1c.offset as usize + 1] & 0x1f,
+        level,
+        "seq_level_idx"
+    );
+    let samples: Vec<isobmff::Sample> = t
+        .samples(Cursor::new(&file), &lim, &cancel)
+        .map(Result::unwrap)
+        .collect();
+    assert_eq!(samples.len(), want.len(), "one sample per kept frame");
+    for (s, &p) in samples.iter().zip(&want) {
+        assert_eq!(s.cto, 0);
+        assert_eq!(s.dts - samples[0].dts, p - want[0], "pts");
+    }
+    // Every fragment starts with a key frame.
+    for (k, &m) in moofs(&file).iter().enumerate() {
+        let first = samples.iter().find(|s| s.range.offset > m);
+        assert!(first.expect("fragment without video").sync, "fragment {k}");
+    }
+    let mut dec = av1::Decoder::new(av1::Options::default(), av1::Limits::default());
+    let mut reader = av1::HeaderReader::new(&av1::Limits::default());
+    let (mut frames, mut kinds, mut decoded) = (Vec::new(), Vec::new(), 0);
+    for (i, s) in samples.iter().enumerate() {
+        let data = bytes(&file, s.range);
+        let facts = reader
+            .read_unit(data, av1::Format::Section5, &cancel)
+            .unwrap();
+        let (kind, flags) = match facts.frames.as_slice() {
+            [f] if s.sync => {
+                assert!(f.info.show_frame, "sample {i}");
+                (Kind::Key, 0x0240_0000)
+            }
+            [f] if f.info.show_existing_frame => (Kind::Show, 0x0181_0000),
+            [f] => {
+                assert!(f.info.show_frame, "sample {i}");
+                (Kind::Lone, 0x0141_0000)
+            }
+            [hidden, f] => {
+                assert!(!hidden.info.show_frame, "sample {i}");
+                assert!(f.info.show_frame, "sample {i}");
+                (Kind::Group, 0x0141_0000)
+            }
+            n => panic!("sample {i}: {} frames", n.len()),
+        };
+        assert_eq!(s.flags, Some(flags), "sample {i} flags");
+        // A group is followed by the sample that shows its hidden frame, and only by it.
+        let after_group = kinds.last() == Some(&Kind::Group);
+        assert_eq!(kind == Kind::Show, after_group, "sample {i}: {kind:?}");
+        decoded += facts
+            .frames
+            .iter()
+            .filter(|f| !f.info.show_existing_frame)
+            .count();
+        let mut f = dec
+            .decode_temporal_unit(data, av1::Format::Section5, &cancel)
+            .unwrap();
+        assert_eq!(f.len(), 1, "shown frames of sample {i}");
+        let f = f.remove(0);
+        assert_eq!((f.width, f.height), size);
+        frames.push(f);
+        kinds.push(kind);
+    }
+    assert_ne!(kinds.last(), Some(&Kind::Group), "a group without its show");
+    assert_eq!(decoded, want.len(), "decoded frames");
+    keep(stem, &file);
+    (frames, kinds, file)
+}
+
+/// The Dolby Vision 8.4 source at depth 1 (kept as `dv84_h1.av1.mp4`): 48 frames of one fragment,
+/// the last inter frame (the 47th is odd) coded alone at the end flush. Each shown frame carries
+/// its own source RPU in the unit that shows it, so the T.35 payloads are the depth 0 copy's.
+#[test]
+fn depth1_dolby_vision() {
+    let _g = serial();
+    let (frames, kinds, file) = check_depth1("dv84.mp4", "dv84_h1", (256, 144), 0);
+    assert_eq!(frames.len(), 48);
+    assert!(kinds.contains(&Kind::Group));
+    assert_eq!(kinds.last(), Some(&Kind::Lone));
+    let rpus = source_rpus(&fixture("dv84.mp4"));
+    assert_eq!(t35s(&frames), expected(&rpus, &[true; 48], None).0);
+    assert_eq!(copy_dvvc(&file), dvvc_l1());
+}
+
+/// `m4_8s.mov` at depth 1: 240 frames in 4 fragments at level 3.0 (the depth lifts 640x360 at 30
+/// fps from 2.1 to 3.0, `levels_at_depth`). The frame held when a fragment's key frame comes is
+/// coded alone, first: no group is left open before a key frame, and a lone frame comes out.
+#[test]
+fn depth1_key_boundaries_and_level() {
+    let _g = serial();
+    let (frames, kinds, file) = check_depth1("m4_8s.mov", "m4_8s_h1", (640, 360), 4);
+    assert_eq!(frames.len(), 240);
+    assert_eq!(fragments(&file), 4);
+    assert!(kinds.contains(&Kind::Group));
+    assert!(kinds.contains(&Kind::Lone));
+}
+
 /// The AAC and raw-box copy of `name`: the video as for the video-only fixtures; the audio
 /// samples, `mp4a` entry and raw boxes byte for byte; the audio edit the source's; the
 /// audio interleaved at each of the `frags` fragment cuts.
@@ -1814,7 +1950,9 @@ fn encode_share_at_2184x1080() {
             force_key: f == 3,
             metadata: &[],
         };
-        let unit = enc.encode(&frame, &lim, &cancel).unwrap();
+        let units = enc.encode(&frame, &lim, &cancel).unwrap();
+        assert_eq!(units.len(), 1, "frame {f}");
+        let unit = &units[0];
         assert_eq!(unit.key, f == 0 || f == 3, "frame {f}");
         sizes.push(unit.sample().len());
     }

@@ -9,6 +9,7 @@
 //! at each fragment cut.
 
 use std::cell::{OnceCell, RefCell};
+use std::collections::VecDeque;
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::iter::Peekable;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -42,6 +43,12 @@ const TOTAL: usize = 768 * MIB;
 /// Every 2 s fragment also starts with a key frame (`Frames::picture`), so the interval adds a key
 /// frame inside a fragment only above about 30 fps.
 const KEY_INTERVAL: u32 = 60;
+
+/// The highest level the frame hierarchy may take a copy to: 4.1 (`seq_level_idx` 9).
+const LEVEL_CEILING: u8 = 9;
+/// The copy's frame hierarchy depth: 0 (each frame shown as it is coded). Depth 1 becomes the
+/// default only by a measured keep rule (docs/pipeline.md, Encoder); tests use `encode_av1_depth`.
+const DEPTH: u8 = 0;
 
 /// The key interval of a copy at the rate `(n, d)` frames per second, `None` when it is not known.
 /// A copy from 50 to 60 fps keeps one fragment's frames, `ceil(2 n / d)` (100 to 120, under the 7
@@ -103,6 +110,7 @@ const DOLBY: Error = Error::Unsupported(Unsupported::DolbyVision);
 const DOLBY_PROFILE: Error = Error::Unsupported(Unsupported::DolbyVisionProfile);
 const WRITER: Error = Error::Malformed("writer");
 const SAMPLE_BYTES: Error = Error::Malformed("sample bytes");
+const UNIT: Error = Error::Malformed("av1 unit");
 
 /// Writes the AV1 copy of the HEVC video in `src`: the body (the movie fragments) goes to
 /// `av1_body` as it is made and the head (`ftyp`, `moov`, `sidx`) is returned with the copy's
@@ -140,7 +148,7 @@ pub fn encode_av1<R: Read + Seek, W: Write>(
     limits: &Limits,
     cancel: &AtomicBool,
 ) -> Result<Copied, Error> {
-    let (copy, source_bytes) = encode(src, av1_body, params, limits, cancel, None)?;
+    let (copy, source_bytes) = encode(src, av1_body, params, limits, cancel, None, DEPTH)?;
     keep_check(source_bytes, copy.bytes).map_err(|e| match e {
         Error::KeepOriginal(k) => Error::KeepOriginal(Keep {
             pre: Some(copy.pre),
@@ -164,7 +172,25 @@ pub fn encode_av1_unchecked<R: Read + Seek, W: Write>(
     limits: &Limits,
     cancel: &AtomicBool,
 ) -> Result<Copied, Error> {
-    encode(src, av1_body, params, limits, cancel, None).map(|(copy, _)| copy)
+    encode(src, av1_body, params, limits, cancel, None, DEPTH).map(|(copy, _)| copy)
+}
+
+/// [`encode_av1_unchecked`] with the frame hierarchy at `max_depth` instead of the copy's depth,
+/// for the depth 1 tests.
+///
+/// # Errors
+///
+/// As [`encode_av1_unchecked`].
+#[cfg(feature = "fixtures")]
+pub fn encode_av1_depth<R: Read + Seek, W: Write>(
+    src: R,
+    av1_body: W,
+    params: &Params,
+    limits: &Limits,
+    cancel: &AtomicBool,
+    max_depth: u8,
+) -> Result<Copied, Error> {
+    encode(src, av1_body, params, limits, cancel, None, max_depth).map(|(copy, _)| copy)
 }
 
 /// [`encode_av1_unchecked`] with av1's rate cap at `max_bytes` a second instead of the level's
@@ -183,7 +209,7 @@ pub fn encode_av1_capped<R: Read + Seek, W: Write>(
     max_bytes: u64,
 ) -> Result<Copied, Error> {
     let knobs = Some((Some(max_bytes), av1::Speed::Fast));
-    encode(src, av1_body, params, limits, cancel, knobs).map(|(copy, _)| copy)
+    encode(src, av1_body, params, limits, cancel, knobs, DEPTH).map(|(copy, _)| copy)
 }
 
 /// [`encode_av1_unchecked`] at `speed`, with av1's rate cap at `max_bytes` a second, or with no
@@ -205,7 +231,7 @@ pub fn encode_av1_with<R: Read + Seek, W: Write>(
     speed: av1::Speed,
 ) -> Result<Copied, Error> {
     let knobs = Some((max_bytes, speed));
-    encode(src, av1_body, params, limits, cancel, knobs).map(|(copy, _)| copy)
+    encode(src, av1_body, params, limits, cancel, knobs, DEPTH).map(|(copy, _)| copy)
 }
 
 /// The copy and the source file's length. `knobs` (tests and data runs) replaces the level's
@@ -217,6 +243,7 @@ fn encode<R: Read + Seek, W: Write>(
     limits: &Limits,
     cancel: &AtomicBool,
     knobs: Option<(Option<u64>, av1::Speed)>,
+    max_depth: u8,
 ) -> Result<(Copied, u64), Error> {
     if params.q > 100 || params.r > 2 {
         return Err(Error::Invalid("params"));
@@ -396,8 +423,8 @@ fn encode<R: Read + Seek, W: Write>(
             .ok_or(Error::Malformed("copy pixels"))?,
         bit_depth: info.bit_depth_luma,
     };
-    let seq_level_idx = av1::choose_level(size.0, size.1, &timing, None, &av1_limits)?;
-    let mut level = cap::Level::av1(seq_level_idx)?;
+    let (base, seq_level_idx) = levels(size, &timing, max_depth, &av1_limits)?;
+    let mut level = cap::Level::av1(base)?;
     // A Dolby Vision copy: its level by the same rate rule, and the lower of the two caps.
     let dvvc = if dv {
         let (l, mbps) = dolby::level(size.0, size.1, ts, keeper.g_min())?;
@@ -503,7 +530,8 @@ fn encode<R: Read + Seek, W: Write>(
     };
 
     // The encoder: one stream for the copy, key and inter frames, at `q - 15r` (the gate retry
-    // `r`), under av1's own rate cap of the level's bitrate over 1 s.
+    // `r`), under av1's own rate cap of the depth 0 level's bitrate over 1 s (the cap follows the
+    // depth 0 level, not the one the hierarchy signals).
     let color = av1::ColorInfo {
         color_primaries: vui.colour_primaries,
         transfer_characteristics: vui.transfer_characteristics,
@@ -537,7 +565,11 @@ fn encode<R: Read + Seek, W: Write>(
             window: u64::from(ts),
         }),
     };
-    let enc = av1::VideoEncoder::new(&format, &opts, &av1_limits)?;
+    let hierarchy = av1::Hierarchy {
+        max_depth,
+        level_ceiling: LEVEL_CEILING,
+    };
+    let enc = av1::VideoEncoder::new_hierarchy(&format, &opts, &hierarchy, &av1_limits)?;
     // `seq_level_idx[0]`, the low 5 bits of the second `av1C` byte: the level chosen above.
     let [_, profile_level, _, _] = enc.av1c();
     if profile_level & 0x1f != seq_level_idx {
@@ -571,6 +603,7 @@ fn encode<R: Read + Seek, W: Write>(
         fragment: 0,
         delta: None,
         outputs: 0,
+        pending: VecDeque::with_capacity(2),
         carry,
         cancel,
     };
@@ -626,16 +659,19 @@ fn encode<R: Read + Seek, W: Write>(
         // The tag carries the decode number: equal presentation times still have one order.
         dec.push(&sample, s.number, cancel)?;
         while let Some((tag, pic)) = dec.pull() {
-            if let Some(k) = frames.picture(tag, &pic)? {
+            for k in frames.picture(tag, &pic)? {
                 out.push(k)?;
             }
         }
     }
     dec.flush()?;
     while let Some((tag, pic)) = dec.pull() {
-        if let Some(k) = frames.picture(tag, &pic)? {
+        for k in frames.picture(tag, &pic)? {
             out.push(k)?;
         }
+    }
+    for k in frames.flush()? {
+        out.push(k)?;
     }
     // Every sample gives exactly one picture (PicOutputFlag 0 is caught here), and every RPU
     // went with its picture. An RPU whose picture is never output is not dropped early: the
@@ -651,6 +687,20 @@ fn encode<R: Read + Seek, W: Write>(
         .ok_or(WRITER)?;
     let source_bytes = Shared(&cell).seek(SeekFrom::End(0)).map_err(io_err)?;
     Ok((Copied { head, bytes, pre }, source_bytes))
+}
+
+/// The level of the rate cap and `ByteCap` (depth 0) and the level written in the stream (the
+/// copy's depth, up to [`LEVEL_CEILING`]): the cap follows the depth 0 level.
+fn levels(
+    size: (u32, u32),
+    timing: &av1::VideoTiming,
+    max_depth: u8,
+    limits: &av1::Limits,
+) -> Result<(u8, u8), Error> {
+    let (w, h) = size;
+    let base = av1::choose_level(w, h, timing, None, limits)?;
+    let (level, _) = av1::choose_level_depth(w, h, timing, None, LEVEL_CEILING, max_depth, limits)?;
+    Ok((base, level))
 }
 
 /// `max_alloc` covers every share, or `LimitExceeded`.
@@ -1311,6 +1361,16 @@ struct Kept {
     cut: bool,
 }
 
+/// A kept frame given to the encoder whose unit has not come out (at most two).
+struct Pending {
+    pts: i64,
+    /// `pts - p0`: the `pts` of the unit that shows the frame.
+    rel: u64,
+    delta: Option<u64>,
+    duration: u32,
+    cut: bool,
+}
+
 /// The per-picture state of walk C.
 struct Frames<'a, R> {
     /// Every frame in presentation order, with keep or drop.
@@ -1347,6 +1407,8 @@ struct Frames<'a, R> {
     /// The last kept frame's decode gap, for the last frame.
     delta: Option<u64>,
     outputs: u64,
+    /// The kept frames given to the encoder whose unit has not come out, oldest first.
+    pending: VecDeque<Pending>,
     /// The RPUs of a Dolby Vision source.
     carry: Option<dolby::Carry>,
     cancel: &'a AtomicBool,
@@ -1357,7 +1419,7 @@ impl<R: Read + Seek> Frames<'_, R> {
     /// scale, the encode and the byte check. A kept frame is a key frame when it starts a
     /// fragment, when a persisting SEI message changed since the last kept frame, or when the
     /// encoder's key interval since the last key frame is reached.
-    fn picture(&mut self, tag: u64, pic: &hevc::Picture) -> Result<Option<Kept>, Error> {
+    fn picture(&mut self, tag: u64, pic: &hevc::Picture) -> Result<Vec<Kept>, Error> {
         let (pts, keep) = self.timeline.pair(tag)?;
         self.outputs = self.outputs.checked_add(1).ok_or(OUTPUT_COUNT)?;
         let i = &pic.info;
@@ -1380,7 +1442,7 @@ impl<R: Read + Seek> Frames<'_, R> {
             md.extend(c.frame(tag, keep, self.cancel)?);
         }
         if !keep {
-            return Ok(None);
+            return Ok(Vec::new());
         }
         if self.next_kept != Some(pts) {
             return Err(Error::Malformed("timeline"));
@@ -1429,36 +1491,71 @@ impl<R: Read + Seek> Frames<'_, R> {
             force_key: cut || changed,
             metadata: &md,
         };
-        let unit = self.enc.encode(&frame, &self.av1_limits, self.cancel)?;
-        // The frame's OBUs: a key unit also carries the sequence header.
-        let sample_bytes = u64::try_from(unit.sample().len()).map_err(|_| TIMING)?;
-        let seq = if unit.key {
-            self.enc.sequence_header().len()
-        } else {
-            0
-        };
-        let seq = u64::try_from(seq).map_err(|_| TIMING)?;
-        let size = cap::Encoded {
-            sample_bytes,
-            frame_obu_bytes: sample_bytes.saturating_sub(seq),
-        };
-        if let Some(cap) = &mut self.cap {
-            cap.check(pts, delta, size)?;
-        }
-        // A key frame (`refresh_frame_flags` 0xFF, AV1 5.9.2) is a sync sample that depends on
-        // none; an inter frame depends on earlier ones. Every frame refreshes at least one
-        // reference slot, so each may be depended on (`sample_is_depended_on` 1).
-        let flags = video_flags(unit.key, unit.key, false);
-        Ok(Some(Kept {
-            unit,
+        self.pending.push_back(Pending {
             pts,
-            sample: WriteSample {
-                duration,
+            rel,
+            delta,
+            duration,
+            cut,
+        });
+        let units = self.enc.encode(&frame, &self.av1_limits, self.cancel)?;
+        self.samples(units)
+    }
+
+    /// The samples of the units the encoder gave out. Each unit shows one kept frame and units
+    /// come out in presentation order, so the oldest pending frame gives the unit's duration,
+    /// fragment cut and decode gap.
+    fn samples(&mut self, units: Vec<av1::Unit>) -> Result<Vec<Kept>, Error> {
+        let mut out = Vec::with_capacity(units.len());
+        for unit in units {
+            let f = self.pending.pop_front().ok_or(UNIT)?;
+            if unit.pts != f.rel {
+                return Err(UNIT);
+            }
+            // The frame's OBUs: a key unit also carries the sequence header.
+            let sample_bytes = u64::try_from(unit.sample().len()).map_err(|_| TIMING)?;
+            let seq = if unit.key {
+                self.enc.sequence_header().len()
+            } else {
+                0
+            };
+            let seq = u64::try_from(seq).map_err(|_| TIMING)?;
+            let size = cap::Encoded {
+                sample_bytes,
+                frame_obu_bytes: sample_bytes.saturating_sub(seq),
+                decoded_frames: unit.decoded,
+            };
+            if let Some(cap) = &mut self.cap {
+                cap.check(f.pts, f.delta, size)?;
+            }
+            // A key frame (`refresh_frame_flags` 0xFF, AV1 5.9.2) is a sync sample that depends
+            // on none; an inter frame depends on earlier ones. A unit with `referenced` false (at
+            // depth 1, the one that shows a hidden frame) may not be depended on
+            // (`sample_is_depended_on` 2); any other may (1).
+            let flags = video_flags(unit.key, unit.key, !unit.referenced);
+            let sample = WriteSample {
+                duration: f.duration,
                 cto: 0,
                 flags,
-            },
-            cut,
-        }))
+            };
+            out.push(Kept {
+                unit,
+                pts: f.pts,
+                sample,
+                cut: f.cut,
+            });
+        }
+        Ok(out)
+    }
+
+    /// The units the encoder still holds at the end of the stream; every kept frame has one.
+    fn flush(&mut self) -> Result<Vec<Kept>, Error> {
+        let units = self.enc.flush(&self.av1_limits, self.cancel)?;
+        let kept = self.samples(units)?;
+        if !self.pending.is_empty() {
+            return Err(OUTPUT_COUNT);
+        }
+        Ok(kept)
     }
 }
 
@@ -1689,6 +1786,22 @@ mod tests {
         assert_eq!(check_budget((768 << 20) - 1), Err(Error::LimitExceeded));
         assert_eq!(check_budget(767 << 20), Err(Error::LimitExceeded));
         assert_eq!(check_budget(usize::MAX), Ok(()));
+    }
+
+    #[test]
+    fn levels_at_depth() {
+        let timing = |gap, fps| av1::VideoTiming {
+            timescale: 600,
+            min_gap: Some(gap),
+            max_frames_per_second: fps,
+        };
+        let l = av1::Limits::default();
+        let (t30, t60) = (timing(20, 30), timing(10, 60));
+        assert_eq!(levels((1920, 1080), &t30, 0, &l), Ok((8, 8)));
+        assert_eq!(levels((1920, 1080), &t30, 1, &l), Ok((8, 9)));
+        assert_eq!(levels((1920, 1080), &t60, 1, &l), Ok((9, 9)));
+        assert_eq!(levels((640, 360), &t30, 1, &l), Ok((1, 4)));
+        assert_eq!(cap::Level::av1(8).map(|l| l.cap_kbps), Ok(12_000));
     }
 
     #[test]

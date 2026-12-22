@@ -65,13 +65,15 @@ impl Level {
     }
 }
 
-/// The size of one encoded frame.
+/// The size of one encoded sample (temporal unit).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Encoded {
     /// The whole sample, every OBU included: what the window counts.
     pub sample_bytes: u64,
     /// The frame's OBUs (frame, frame header, metadata, tile group); `B` is this minus 128.
     pub frame_obu_bytes: u64,
+    /// The frames decoded from the sample: 1; 2 with a hidden frame; 0 for a `show_existing_frame`.
+    pub decoded_frames: u32,
 }
 
 /// The byte check state for one copy: the `(pts, bytes)` of the kept samples of the last second.
@@ -110,7 +112,7 @@ impl ByteCap {
     ///
     /// A frame passes when `8 * (W_f + B_f) <= cap_kbps * 1000` (`W_f` the bytes of the kept
     /// samples with `pts` in `(pts - ts, pts)`, `B_f` its `sample_bytes`), `5*U >= 4*B` and, with
-    /// `delta`, `U * MaxDisplayRate * Δ_t >= B * MainCR * n * ts`.
+    /// `delta`, `U * MaxDisplayRate * Δ_t >= B * MainCR * n * d * ts` (`d` the decoded frames).
     ///
     /// Errors: a frame that does not pass is `RateCap`; a `pts` not above the last, more than
     /// 301 frames in one second, or an overflow is `Timing`.
@@ -159,8 +161,9 @@ impl ByteCap {
             mul(self.u, u128::from(self.level.max_display_rate))?,
             u128::from(delta),
         )?;
+        let decoded = mul(self.n, u128::from(e.decoded_frames))?;
         let rhs = mul(
-            mul(mul(b, u128::from(self.level.main_cr))?, self.n)?,
+            mul(mul(b, u128::from(self.level.main_cr))?, decoded)?,
             u128::from(self.ts),
         )?;
         Ok(lhs >= rhs)
@@ -190,6 +193,7 @@ mod tests {
         Encoded {
             sample_bytes,
             frame_obu_bytes,
+            decoded_frames: 1,
         }
     }
 
@@ -290,6 +294,23 @@ mod tests {
         assert_eq!(cap.check(0, None, sized(187_500, 0)), Ok(()));
         let mut cap = ByteCap::new(l20, 320, 240, 600).unwrap();
         assert_eq!(cap.check(0, None, sized(187_501, 0)), Err(RATE_CAP));
+    }
+
+    #[test]
+    fn decoded_frames_scale_the_ratio_bound() {
+        // Two decoded frames halve the bound: B <= 130,680, that is 130,808 bytes of frame OBUs.
+        let two = |bytes| Encoded {
+            decoded_frames: 2,
+            ..sized(bytes, bytes)
+        };
+        assert_eq!(m4().check(0, Some(20), two(130_808)), Ok(()));
+        assert_eq!(m4().check(0, Some(20), two(130_809)), Err(RATE_CAP));
+        // A `show_existing_frame` unit decodes nothing: only 5U >= 4B (540,128) applies.
+        let none = Encoded {
+            decoded_frames: 0,
+            ..sized(0, 540_128)
+        };
+        assert_eq!(m4().check(0, Some(20), none), Ok(()));
     }
 
     #[test]

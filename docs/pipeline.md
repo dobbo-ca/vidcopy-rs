@@ -77,17 +77,26 @@ One reader serves every walk; nothing grows with the length of the source.
 3. Walk A, presentation order: `timing::end` and the rate classifier.
 4. Walk B, presentation order: `Keeper` gives the kept frames, `g_min` and `s_max`; then
    `scale::size`, av1 `choose_level` on the copy's size and kept timing (a `min_gap` of `g_min`,
-   or 1 s when one frame is kept, which gives the same level as none), and `ByteCap` for that
-   level. The level is chosen before the encoder is made, so a copy above 4.1 is
-   `LevelLimit` whatever its encoder would need.
+   or 1 s when one frame is kept, which gives the same level as none) gives the level of the
+   rate cap and of `ByteCap` (one decoded frame per unit); `choose_level_depth` (ceiling 4.1,
+   the copy's depth) gives the signalled level, which counts every decoded frame. The levels
+   are chosen before the encoder is made, so a copy above 4.1 is `LevelLimit` whatever its
+   encoder would need.
+
+   Decision: 12 Mbps cap kept at 1080p30; the cap follows the depth-0 level. Reason: the cap
+   budgets the bytes of each second of shown video. A hidden frame changes the decode work, not
+   the frames the viewer gets. Raising the cap with the signalled level (4.0's 12 Mbps to 4.1's
+   20 Mbps) would let a depth-1 copy spend two thirds more bytes on the same frames, and its keep
+   rule would compare copies under different caps. The lower level's numbers are at or below the
+   signalled level's in every column, so the copy conforms to the level it signals.
 5. Edit list through isobmff `copy_edits` (a rate other than 1 was refused in the probe); the copy's
    first frame starts at the first kept `pts` plus the decode shift `S`, and a source lead (an
    empty edit of more than 0 ticks) stays the copy's own empty edit. A lead before a `media_time`
    above 0, or with `S` above 0, is `Timing`. The video `tapt`, when there is
    one, is isobmff `TrackAperture::read`, scaled by the coded sizes (`TrackAperture::scaled`).
    Then the scaler and one av1 `VideoEncoder` for the whole copy (Encoder, below); its `av1C` is
-   the encoder's four bytes and sequence header, and its level must be the one chosen in step 4
-   (else `Malformed("av1 level")`).
+   the encoder's four bytes and sequence header, and its level must be the signalled one chosen
+   in step 4 (else `Malformed("av1 level")`).
 6. Walk C, decode order: each sample goes to the hevc decoder, tagged with its decode number;
    each output picture is checked against a third walk of the presentation times (order, size,
    depth, colour codes equal to the `hvcC` VUI). Order: the k-th output picture must carry the
@@ -101,19 +110,24 @@ One reader serves every walk; nothing grows with the length of the source.
    encode, because a fragment starts with a key frame. Before the cut, every
    sample of a copied track whose decode time is before the new fragment's first `pts` (each in its own
    timescale, edit lists left out) goes into the fragment being closed, in decode order.
-7. After the decoder flush: the output count must equal the sample count, every kept frame
-   must have been written and, for a Dolby Vision source, no RPU may be left held
-   (`Timing("timing: output count")`). The audio left goes into the last
+7. After the decoder flush, the av1 `flush` (the units the encoder still holds): the output
+   count must equal the sample count, every kept frame must have been written (a kept frame
+   left without a unit is `Timing("timing: output count")`) and, for a Dolby Vision source, no
+   RPU may be left held. A unit whose `pts` is not the next kept frame's is
+   `Malformed("av1 unit")`. The audio left goes into the last
    fragment, then the writer returns the head. Last, the keep check (above).
 
-Each sample's duration is the next kept `pts` minus its own; the last one ends at
-`timing::end`. A key frame's sample flags are `video_flags(true, true, false)`, `0x0240_0000`:
+Each unit is one sample; its duration is the next kept `pts` minus its own; the last one ends at
+`timing::end`. The flags are `video_flags(key, key, !referenced)` of the av1 `Unit`. A key
+frame's sample flags are `video_flags(true, true, false)`, `0x0240_0000`:
 a sync sample that depends on no other (`sample_depends_on` 2) and may be depended on
 (`sample_is_depended_on` 1), its `refresh_frame_flags` 0xFF (AV1 5.9.2). An inter frame's are
 `video_flags(false, false, false)`, `0x0141_0000`: not a sync sample, depends on others
 (`sample_depends_on` 1) and may be depended on (`sample_is_depended_on` 1), since every frame
-of the encoder refreshes at least one reference slot. The composition offset is 0 and there is
-no reorder: the encoder returns each frame's unit at once, shown, with no flush. The `av01`
+of the encoder refreshes at least one reference slot. A unit with `referenced` false (at depth
+1, the one that shows a hidden frame) is `video_flags(false, false, true)`, `0x0181_0000`:
+`sample_is_depended_on` 2. Units come out in presentation order, one per kept frame, so the
+decode time equals the presentation time at every depth and the composition offset is 0. The `av01`
 entry keeps `pasp`, `mdcv`, `clli`, `amve` whole; `clap` and the `tkhd` size are scaled
 exactly; `colr` is `nclx` from the VUI; for a Dolby Vision source a `dvvC` comes straight after
 the `av1C` (Dolby Vision, below).
@@ -137,8 +151,8 @@ reference names the same track. A reference of 0 is copied as it is.
 
 ## Encoder
 
-One av1 `VideoEncoder` codes the copy: key frames and inter frames, in presentation order, each
-returned at once (no delay, no flush). It is made once per call with:
+One av1 `VideoEncoder` codes the copy: key frames and inter frames, given in presentation order;
+each call returns the ready units (at depth 0 the frame's own, no delay). It is made once per call with:
 
 - `VideoFormat`: the copy's size, the source bit depth, `Layout::Yuv420` and the VUI's colour
   codes, range and siting.
@@ -150,7 +164,12 @@ returned at once (no delay, no flush). It is made once per call with:
   (only with the full-frame-rate opt-in; the default plan decimates to 30 or less) uses its 2 s
   fragment's frame count, `ceil(2n/d)` for the rate `n/d`: 100 to 120, under the order hint's
   128, so no key frame falls inside a fragment.
-- `rate_cap`: the level's bitrate over 1 s, `max_bytes = cap_kbps * 125` and `window = ts`
+- `Hierarchy`: `max_depth` 0 (`DEPTH`: each frame shown as it is coded), `level_ceiling` 9 (4.1).
+  Decision: depth stays 0 in this change; depth 1 becomes the default only by a measured keep
+  rule. Reason: a default switch changes every copy's bytes and is judged on measurements this
+  change does not make. The depth is a parameter of the pipeline (the `fixtures` entry
+  `encode_av1_depth` sets it for the depth 1 tests).
+- `rate_cap`: the depth-0 level's bitrate over 1 s, `max_bytes = cap_kbps * 125` and `window = ts`
   (docs/cap.md).
 
 Each kept frame goes in with its `pts` minus `p0` (so the encoder's clock starts at 0) and its
@@ -162,6 +181,16 @@ with a key frame; at 30 fps and below the interval falls inside a fragment only 
 little fast. Only a key frame's unit carries the sequence header; it is the same on every key
 frame and is the one in the `av1C`.
 
+At depth 1 the later of each two inter frames is coded first as a hidden frame, then the earlier
+frame shown, then a `show_existing_frame` unit for the hidden one: the first frame of a pair
+waits in the encoder for the second. Each call to `encode` returns zero or more units. vidcopy
+keeps the given frames in a queue (`pending`, at most two); each unit shows the oldest, which
+supplies the sample's duration, cut flag and decode gap. A frame held when a key frame comes (a
+fragment start, a changed persisting SEI message, the key interval) is coded alone, and its unit
+comes out before the key frame's, in the same call; the one held at the end comes out of
+`flush`. The metadata of a frame (SEI and the Dolby Vision T.35) comes out in the unit that
+shows it.
+
 ## Budgets
 
 | Share | `max_alloc` | Notes |
@@ -170,7 +199,7 @@ frame and is the one in the `av1C`.
 | decode | 352 MiB | hevc, its DPB the only picture queue |
 | scale | 32 MiB | yuvscale |
 | frames | 128 MiB | vidcopy's buffers: one source picture, the copy picture (8 and 16 bit), the largest sample; for a Dolby Vision source also the held RPUs (at most 32, each within one dovi-rs call's 1 MiB) and two dovi-rs calls, about 34 MiB more (Dolby Vision, below) |
-| encode | 160 MiB | av1: the video encoder's stream (4 reference frames, the quarter-size planes of the latest, the timing and rate cap rings), held for the whole copy, plus one frame's working set |
+| encode | 160 MiB | av1: the video encoder's stream (4 reference frames; at depth 1 also a fifth reference frame and the held source frame, the quarter-size planes of the latest, the timing and rate cap rings), held for the whole copy, plus one frame's working set |
 | mux | 32 MiB | isobmff writer, one 2 s fragment (audio included) |
 | total | 768 MiB | the least `max_alloc` a call accepts |
 
