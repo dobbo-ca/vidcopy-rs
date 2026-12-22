@@ -11,7 +11,7 @@ compressed-size bound in two places:
   copy is `Unsupported(RateCap)`. The quality starts at `q - 15r` (`r` the gate retry), so
   every frame is at `q - 15r`, 15 or 30 below it. The cap is greedy: it holds no share for later
   frames.
-- **The byte check (`ByteCap`).** After each frame, vidcopy checks the compressed-size bound,
+- **The byte check (`ByteCap`).** After each unit, vidcopy checks the compressed-size bound,
   which the encoder does not, and the same 1 s window again on the sample bytes (without the
   temporal delimiter, so it cannot fail where the encoder's passed; it is a guard). A frame that
   fails is `Unsupported(RateCap)`. The module has no encoder dependency: the caller passes the
@@ -24,7 +24,8 @@ compressed-size bound in two places:
   `Level::with_dv`), `main_cr` (`MainCR`: 2 up to 3.1, 4 at 4.x) and `max_display_rate`
   (`MaxDisplayRate`).
 - The copy's coded size `W x H` and the timescale `ts`.
-- Per kept frame, in increasing `pts`: its `pts`, its planned decode gap `Δ_t` from the timestamp
+- Per unit (one per kept frame), in increasing `pts`: its `pts`, its planned decode gap `Δ_t` from
+  the timestamp
   pass (the last frame uses the previous gap; `None` when only one frame is kept), the sample
   bytes `B_f` (every OBU) and the frame OBU bytes (frame, frame header, metadata, tile group):
   the sample less the sequence header on a key frame, the whole sample on an inter frame.
@@ -38,8 +39,18 @@ Frame `f` passes when all of these hold, in `u128` checked arithmetic:
 1. `8 * (W_f + B_f) <= cap_kbps * 1000` (the bitrate cap over the 1 s window ending at `f`; the
    windows ending at later frames are checked when those frames come).
 2. `5*U >= 4*B`.
-3. `U * MaxDisplayRate * Δ_t >= B * MainCR * n * ts` (one decoded frame per unit: the encoder
-   writes no hidden frame). Skipped when `Δ_t` is `None`.
+3. `U * MaxDisplayRate * Δ_t >= B * MainCR * n * d * ts`, where `d` is the frames decoded from the
+   unit (1; 2 with a hidden frame; 0 for `show_existing`). `B` is the unit's bytes, both frames
+   together, which is conservative per frame. Skipped when `Δ_t` is `None`.
+
+The level of the cap and the check is the depth-0 level (`choose_level`), also when the copy's
+frame hierarchy signals a higher one (`choose_level_depth`). Decision: 12 Mbps cap kept at
+1080p30; the cap follows the depth-0 level. Reason: the cap budgets the bytes of each second of
+shown video. A hidden frame changes the decode work, not the frames the viewer gets. Raising the
+cap with the signalled level (4.0's 12 Mbps to 4.1's 20 Mbps) would let a depth-1 copy spend two
+thirds more bytes on the same frames, and its keep rule would compare copies under different
+caps. The lower level's numbers are at or below the signalled level's in every column, so the
+copy conforms to the level it signals.
 
 ## Check
 
@@ -72,6 +83,9 @@ At AV1 2.1 (3 Mbps, `MainCR` 2, `MaxDisplayRate` 8,363,520), 640x360, `ts` 600:
 - Window: the cap is 375,000 bytes per second. A window total of exactly 375,000 passes; 375,001
   fails. A sample at exactly `p(f) - ts` is outside the window.
 - A single kept frame: only `5*U >= 4*B`, so `B <= 540,000`.
+- Two decoded frames in the unit (`d` 2), M4 `Δ` 20: the bound halves to `B <= 130,680` (`130,680 *
+  552,960,000 = 72,260,812,800,000`), that is 130,808 bytes of frame OBUs; 130,809 fails. A unit
+  with 0 decoded frames (`show_existing`) passes rule 3 at any size; only `5*U >= 4*B` bounds it.
 
 At AV1 2.0 (1.5 Mbps, `cap_kbps` 1500), 320x240, `ts` 600: the cap is 187,500 bytes per second.
 A window total of exactly 187,500 passes; 187,501 fails.

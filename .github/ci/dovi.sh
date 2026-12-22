@@ -115,7 +115,7 @@ compare() {
 	}' "$3" "$4"
 }
 
-for row in "dv84.mp4 dv84.av1.mp4 48" "dv84_60.mp4 dv84_60.av1.mp4 24" "dv84.mp4 dv84_72.av1.mp4 48"; do
+for row in "dv84.mp4 dv84.av1.mp4 48" "dv84_60.mp4 dv84_60.av1.mp4 24" "dv84.mp4 dv84_72.av1.mp4 48" "dv84.mp4 dv84_h1.av1.mp4 48"; do
 	set -- $row
 	src=$fixtures/$1 copy=$out/$2 n=$3
 	stream_check "$copy"

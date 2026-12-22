@@ -41,7 +41,7 @@ its fixture stage needs these exact versions too: the Debian packages above and 
 | `aac_late.mov` | `aac_v1.mov` at 45 frames, the audio 521.333 ms late: an empty edit of 500 ms, then media time 0 | the same; the copy keeps the source's edit list, the empty edit of 500 ms included, and the samples keep their times |
 | `raw_v1.mov`, `raw6_v1.mov` | `aac_v1.mov` and `aac6_v1.mov` stream-copied to fragmented MOV | the macOS job's report only (below) |
 | `tc.mov` | 320x180 at 30, 1 s, all intra, `-timecode 01:00:00:00`: ffmpeg's MOV muxer writes a `tmcd` track (a `tmcd` entry, `gmhd`) and a video `tref` of type `tmcd` | the copy has the same track ids, handlers and order, and the `tref` of every track, the `tmcd` `hdlr`, entry, media header, samples, durations, decode times and edits of the source; the same with the `tmcd` track retyped as a `meta` track with a `mebx` entry. Refused: a `meta` track with a `mett` entry, a `tmcd` track with a `tc64` entry, a track of handler `text` (`TrackType`); the video `tref` naming track 99 (`Container`). `aac_v1.mov` with a rate-2 audio edit is `EditListRate` |
-| `m4_8s.mov` | `m4.mov` at 8 s (480 frames) | peak heap within 10% of `m4.mov`'s; 4 fragments; at a rate cap of 1,000 bytes a second, `RateCap` with no body written and less than half the source read |
+| `m4_8s.mov` | `m4.mov` at 8 s (480 frames) | peak heap within 10% of `m4.mov`'s; 4 fragments; at a rate cap of 1,000 bytes a second, `RateCap` with no body written and less than half the source read; `depth1_key_boundaries_and_level` |
 | `tapt.mov` | 640x360 at 30, 3 frames, 4:3 pixels, so ffmpeg's MOV muxer writes a `tapt` | at a cap of 180, the `tapt` scaled to 320x180 |
 | `hdr_boxes.mov` | `hdr.mov` at 3 frames with Display P3 mastering display SEI, and the same values in the `hvc1` entry's `mdcv` and `clli` (below) | 3 frames; the copy's `mdcv` and `clli` equal the source's |
 | `bt601_625.mov` | 320x180 at 30, 3 frames, 8-bit BT.601 625-line (primaries 5, transfer 6, matrix 5) | 3 frames, codes 5, 6, 5 |
@@ -50,7 +50,7 @@ its fixture stage needs these exact versions too: the Debian packages above and 
 | `pq_boxes.mov` | `pq_sei.mov` with the same values in the entry's `mdcv` and `clli` | the same; the copy's `mdcv` and `clli` equal the source's |
 | `pq_mdcv_differ.mov` | `pq_sei.mov` with an `mdcv` whose minimum luminance is 51 (SEI: 50) and an equal `clli` | `Colour` |
 | `pq_boxes_differ.mov` | `pq_sei.mov` with a `clli` whose MaxFALL is 401 (SEI: 400) | `Colour` |
-| `dv84.mp4` | Dolby Vision 8.4: 256x144 at 24, 48 frames, 10-bit HLG BT.2020 (codes 9, 18, 9), closed GOP of 24, no B-frames, one RPU (NAL 62) per frame from dovi_tool `generate` (dovi-rs `p84.json`: L5 0/0/40/40, L6, four shots of L1, L2 and L8 and two frame edits) and `inject-rpu`; MP4 with an `hvc1` entry, `hvcC` and `dvvC` 8.4 (below) | `dolby_vision_84_copy`, `dolby_vision_scaled`, `dolby_vision_refused` (mutated) |
+| `dv84.mp4` | Dolby Vision 8.4: 256x144 at 24, 48 frames, 10-bit HLG BT.2020 (codes 9, 18, 9), closed GOP of 24, no B-frames, one RPU (NAL 62) per frame from dovi_tool `generate` (dovi-rs `p84.json`: L5 0/0/40/40, L6, four shots of L1, L2 and L8 and two frame edits) and `inject-rpu`; MP4 with an `hvc1` entry, `hvcC` and `dvvC` 8.4 (below) | `dolby_vision_84_copy`, `dolby_vision_scaled`, `depth1_dolby_vision`, `dolby_vision_refused` (mutated) |
 | `dv84_60.mp4` | the same at 60 (0.8 s) | `dolby_vision_decimated` |
 | `dv81.mp4` | `dv84.mp4`'s stream with a `dvvC` of 8.1 (compatibility id 1) | `dolby_vision_refused` |
 | `dv84_hev1.mp4` | `dv84.mp4` in a `hev1` entry | `dolby_vision_refused` |
@@ -137,6 +137,20 @@ forced while the references are held, inside the 160 MiB encode share; the test 
 `2184x1080 video encode: peak heap <B> B, samples [<B>, ...] B`. A copy of `unspec.mov` at gate
 retry 1 and 2 has every frame's `base_q_idx` at `q - 15r`, 15 or 30 below it, and at least one
 at `q - 15r`.
+`encode_av1_depth` (a `fixtures`-feature function, hidden from the docs, that sets the frame
+hierarchy depth; the copy's own depth is 0) runs the depth 1 tests: `depth1_dolby_vision`
+(`dv84.mp4`, 48 frames, the last inter frame coded alone at the end flush, each frame's T.35 in
+the unit that shows it, equal to the depth 0 copy's; kept as `dv84_h1.av1.mp4`, which
+`.github/ci/dovi.sh` checks again with FFmpeg and libdav1d: one Dolby Vision block per frame,
+equal to the source's) and `depth1_key_boundaries_and_level` (`m4_8s.mov`, 240 frames, 4
+fragments, `av1C` level 4; kept as `m4_8s_h1.av1.mp4`). Both go through `check_depth1`: one
+sample per kept frame at its source time, a key frame at every fragment start, each sample a
+key frame (`0x0240_0000`), a group of a hidden and a shown frame (`0x0141_0000`) followed by
+its `show_existing_frame` unit (`0x0181_0000`), or one shown inter frame (`0x0141_0000`); one
+decoded frame per sample; the frames decoded (`show_existing_frame` excluded) equal the kept
+frames. The `pipeline.rs` unit test `levels_at_depth` pins the levels at depth 0 and 1
+(1080p30 8 and 9, 1080p60 9 and 9, 640x360 at 30: 1 and 4) and the 12 Mbps cap of level 8; the
+`cap.rs` test `decoded_frames_scale_the_ratio_bound` the rule 3 bound for 2 and 0 decoded frames.
 The Dolby Vision copies (`dolby_vision_*`) read each source sample's RPU NAL unit with isobmff and
 dovi-rs, apply the same scene-cut move and L5 scaling by hand, and check every kept frame's last
 metadata OBU: one type 4 per frame, equal to the expected T.35 bytes, and unwrapped equal to the
