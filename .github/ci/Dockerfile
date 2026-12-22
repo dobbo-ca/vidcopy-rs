@@ -103,14 +103,24 @@ RUN mkdir /report \
          || { cat /report/score.txt; exit 1; }; } \
     && rm -rf /work/frames
 
-# FFmpeg 9.1 from the release tarball, checked by SHA-256, with Debian bookworm's libdav1d (1.0.0).
-# CI only: ffprobe shows the Dolby Vision side data of a source and of its copy. The build is
-# minimal (--disable-everything, then the mov demuxer and the two decoders it needs). Debian's own
-# FFmpeg (5.1.3) is not installed.
+# FFmpeg 9.1 from the release tarball, checked by SHA-256, with dav1d 1.5.5 built static from its
+# tag (the clone checked against the full commit id). CI only: ffprobe shows the Dolby Vision side
+# data of a source and of its copy. Not Debian bookworm's libdav1d 1.0.0: before 1.2.0 (dav1d
+# 1ed24f0) a show_existing_frame output carries the metadata its hidden frame took, and the
+# unit's own T.35 goes to the next frame decoded. The build is minimal (--disable-everything, then
+# the mov demuxer and the two decoders it needs). Debian's own FFmpeg (5.1.3) is not installed.
 FROM rust:1.99.1-bookworm AS ffmpeg
 RUN apt-get update && apt-get install -y --no-install-recommends \
-      nasm pkg-config xz-utils "libdav1d-dev=1.0.0-2*" \
+      meson nasm ninja-build pkg-config xz-utils \
     && rm -rf /var/lib/apt/lists/*
+RUN set -eu; \
+    git clone -q --branch 1.5.5 --depth 1 https://github.com/videolan/dav1d.git /tmp/dav1d; \
+    test "$(git -C /tmp/dav1d rev-parse HEAD)" = 6c7bee685677fd997a431302be4fea8ea4017606; \
+    meson setup /tmp/dav1d/build /tmp/dav1d --prefix=/opt/dav1d --libdir=lib \
+      --buildtype=release --default-library=static -Denable_tools=false -Denable_tests=false; \
+    ninja -C /tmp/dav1d/build install; \
+    rm -rf /tmp/dav1d
+ENV PKG_CONFIG_PATH=/opt/dav1d/lib/pkgconfig
 RUN set -eu; \
     cd /tmp; \
     curl -fsSL -o ffmpeg-9.1.tar.xz https://ffmpeg.org/releases/ffmpeg-9.1.tar.xz; \
@@ -118,7 +128,8 @@ RUN set -eu; \
       | sha256sum -c -; \
     tar -xJf ffmpeg-9.1.tar.xz; \
     cd ffmpeg-9.1; \
-    ./configure --prefix=/opt/ffmpeg --disable-everything --disable-autodetect --disable-network \
+    ./configure --prefix=/opt/ffmpeg --pkg-config-flags=--static \
+      --disable-everything --disable-autodetect --disable-network \
       --disable-doc --disable-debug --disable-ffplay --enable-libdav1d --enable-protocol=file \
       --enable-demuxer=mov --enable-parser=hevc,av1 --enable-decoder=hevc,libdav1d; \
     make -j"$(nproc)"; \
@@ -128,11 +139,8 @@ RUN set -eu; \
 # The Dolby Vision copies read with FFmpeg 9.1 (.github/ci/dovi.sh): the dvvC of each copy, one
 # metadata block on every frame with the CRC of every RPU checked, and every printed field equal
 # to the source's (the scene flag with the dropped frames' flags carried). A mismatch fails the
-# build; the report is the build output (target quality-report). The libdav1d runtime is the
-# Debian version the FFmpeg stage links.
+# build; the report is the build output (target quality-report). libdav1d is linked in (static).
 FROM rust:1.99.1-bookworm AS dovi-oracle
-RUN apt-get update && apt-get install -y --no-install-recommends "libdav1d6=1.0.0-2*" \
-    && rm -rf /var/lib/apt/lists/*
 COPY --from=ffmpeg /opt/ffmpeg /opt/ffmpeg
 ENV PATH=/opt/ffmpeg/bin:$PATH
 RUN ffprobe -hide_banner -version | head -n 1

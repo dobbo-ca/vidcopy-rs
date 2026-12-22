@@ -115,6 +115,15 @@ compare() {
 	}' "$3" "$4"
 }
 
+# libdav1d 1.2.0 or later (the version libdav1d logs when it opens): before 1.2.0 a
+# show_existing_frame output carries the metadata of the hidden frame it shows, not its own.
+ver=$(ffprobe -v verbose -select_streams v:0 -c:v libdav1d -show_entries stream=index \
+	-of csv=p=0 "$out/dv84.av1.mp4" 2>&1 | sed -n 's/.*libdav1d \([0-9][0-9]*\.[0-9][0-9]*\).*/\1/p' \
+	| head -n 1)
+echo "$ver" | awk -F. '{ exit !($1 > 1 || ($1 == 1 && $2 >= 2)) }' \
+	|| { echo "libdav1d '$ver' is below 1.2.0"; exit 1; }
+echo "dovi libdav1d $ver"
+
 for row in "dv84.mp4 dv84.av1.mp4 48" "dv84_60.mp4 dv84_60.av1.mp4 24" "dv84.mp4 dv84_72.av1.mp4 48" "dv84.mp4 dv84_h1.av1.mp4 48"; do
 	set -- $row
 	src=$fixtures/$1 copy=$out/$2 n=$3
