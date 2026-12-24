@@ -52,7 +52,7 @@ its fixture stage needs these exact versions too: the Debian packages above and 
 | `pq_boxes_differ.mov` | `pq_sei.mov` with a `clli` whose MaxFALL is 401 (SEI: 400) | `Colour` |
 | `dv84.mp4` | Dolby Vision 8.4: 256x144 at 24, 48 frames, 10-bit HLG BT.2020 (codes 9, 18, 9), closed GOP of 24, no B-frames, one RPU (NAL 62) per frame from dovi_tool `generate` (dovi-rs `p84.json`: L5 0/0/40/40, L6, four shots of L1, L2 and L8 and two frame edits) and `inject-rpu`; MP4 with an `hvc1` entry, `hvcC` and `dvvC` 8.4 (below) | `dolby_vision_84_copy`, `depth1_dolby_vision`, `dolby_vision_refused` (mutated) |
 | `dv84_720.mp4` | `dv84.mp4`'s recipe at 1280x720 | `dolby_vision_scaled` |
-| `dv84_60.mp4` | the same at 60 (0.8 s), the third shot starting at frame 31, which the copy drops | `dolby_vision_decimated` |
+| `dv84_60.mp4` | `dv84.mp4`'s recipe at 60 (0.8 s, 256x144), the third shot starting at frame 31, which the copy drops | `dolby_vision_decimated` |
 | `dv84_b.mp4` | `dv84.mp4`'s recipe at 640x360 with B-frames (x265 `bframes=3:b-adapt=0`); the presentation times come from the same encode muxed to MOV, put on the raw stream by the `setts` bitstream filter | `dolby_vision_b_frames` |
 | `dv81.mp4` | `dv84.mp4`'s stream with a `dvvC` of 8.1 (compatibility id 1) | `dolby_vision_refused` |
 | `dv84_hev1.mp4` | `dv84.mp4` in a `hev1` entry | `dolby_vision_refused` |

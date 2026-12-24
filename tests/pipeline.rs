@@ -2022,8 +2022,8 @@ fn copy_reports_its_bytes() {
     assert!(5 * c.bytes <= 4 * source, "{} of {source}", c.bytes);
 }
 
-/// The video samples of `file` in decode order (the Dolby Vision fixtures have no B-frames, so
-/// this is presentation order too).
+/// The video samples of `file` in decode order, which is presentation order only for a source
+/// without B-frames (`dv84_b.mp4` has them).
 fn video_samples(file: &[u8]) -> Vec<isobmff::Sample> {
     let cancel = AtomicBool::new(false);
     let lim = isobmff::Limits::default();
