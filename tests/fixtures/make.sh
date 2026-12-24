@@ -244,19 +244,24 @@ EOF
 dovi_tool generate -j p84.json -o p84.bin
 hlg=colorprim=bt2020:transfer=arib-std-b67:colormatrix=bt2020nc:range=limited
 ffhlg="-color_primaries bt2020 -color_trc arib-std-b67 -colorspace bt2020nc -color_range tv"
-# dv_hevc OUT RATE PIX_FMT: the base layer at RATE and PIX_FMT with the RPUs injected.
-dv_hevc() {
-	ff -f lavfi -i testsrc2=size=256x144:rate="$2" -frames:v 48 -pix_fmt "$3" \
+# dv_bl RATE PIX_FMT BFRAMES FORMAT OUT: the base layer, at dv_size when that is set.
+dv_bl() {
+	ff -f lavfi -i testsrc2=size="${dv_size:-256x144}":rate="$1" -frames:v 48 -pix_fmt "$2" \
 		-c:v libx265 -preset fast $ffhlg \
-		-x265-params "$one:$hlg:keyint=24:min-keyint=24:open-gop=0:scenecut=0:bframes=0" \
-		-flags:v +bitexact -f hevc dv_bl.hevc
-	dovi_tool inject-rpu -i dv_bl.hevc --rpu-in p84.bin -o "$1"
+		-x265-params "$one:$hlg:keyint=24:min-keyint=24:open-gop=0:scenecut=0:bframes=$3" \
+		-flags:v +bitexact -f "$4" "$5"
+}
+# dv_hevc OUT RATE PIX_FMT [BFRAMES [RPUS]]: the base layer with the RPUs injected, one a frame
+# in presentation order.
+dv_hevc() {
+	dv_bl "$2" "$3" "${4:-0}" hevc dv_bl.hevc
+	dovi_tool inject-rpu -i dv_bl.hevc --rpu-in "${5:-p84.bin}" -o "$1"
 	rm dv_bl.hevc
 }
-# dv_mp4 IN RATE TAG DVVC OUT: IN (raw HEVC at RATE) as MP4 with a TAG entry and a dvvC whose
-# bytes 2 to 4 are DVVC (printf octal).
+# dv_mp4 IN RATE TAG DVVC OUT [BSF]: IN (raw HEVC at RATE) as MP4 with a TAG entry and a dvvC
+# whose bytes 2 to 4 are DVVC (printf octal), through the bitstream filter BSF.
 dv_mp4() {
-	ff -framerate "$2" -f hevc -i "$1" -c:v copy \
+	ff -framerate "$2" -f hevc -i "$1" -c:v copy ${6:+-bsf:v "$6"} \
 		-fflags +bitexact -flags:v +bitexact -map_metadata -1 -tag:v "$3" -f mov dv_es.mov
 	{
 		cat dv_es.mov
@@ -286,11 +291,44 @@ dv_hevc dv84.hevc 24 yuv420p10le
 # dv84.mp4: the 8.4 source, hvc1 + hvcC + dvvC 8.4.
 dv_mp4 dv84.hevc 24 hvc1 "$dv84" dv84.mp4
 dv_check dv84.mp4 hvc1 4
-# dv84_60.mp4: the same recipe at 60 (0.8 s), for vidcopy's copy to decimate.
-dv_hevc dv84_60.hevc 60 yuv420p10le
+# dv84_60.mp4: the same recipe at 60 (0.8 s), for vidcopy's copy to decimate, with the third shot
+# at 31: the copy drops that frame, so it must move the scene cut to frame 32.
+sed 's/"start":12,"duration":18/"start":12,"duration":19/; s/"start":30,"duration":10/"start":31,"duration":9/' \
+	p84.json >p84_60.json
+dovi_tool generate -j p84_60.json -o p84_60.bin
+dv_hevc dv84_60.hevc 60 yuv420p10le 0 p84_60.bin
 dv_mp4 dv84_60.hevc 60 hvc1 "$dv84" dv84_60.mp4
 dv_check dv84_60.mp4 hvc1 4
-rm dv84_60.hevc
+rm dv84_60.hevc p84_60.json p84_60.bin
+# dv84_b.mp4: the dv84.mp4 recipe with B-frames. Raw HEVC carries no presentation times, so they
+# are read from the same x265 encode muxed straight to MOV, and setts gives them to the raw
+# stream: packet n gets the rank of its pts, and a dts that runs `d` frames behind. The bitstream
+# filter list is split at commas, so the lookup uses not() alone. 640x360: at 256x144 its copy is
+# below vidgate's score floors.
+dv_size=640x360
+dv_bl 24 yuv420p10le 3:b-adapt=0 mov dv_b.mov
+ffprobe -v error -select_streams v:0 -show_entries packet=pts -of default=nw=1:nk=1 dv_b.mov \
+	>dv_pts.txt
+setts=$(sort -n dv_pts.txt | awk '
+	NR == FNR { rank[$1] = NR - 1; next }
+	{ n = FNR - 1; p = rank[$1]; e = e "+not(N-" n ")*" p; if (n - p > d) d = n - p }
+	END { printf "setts=pts=(0%s)/24/TB:dts=(N-%d)/24/TB", e, d }' - dv_pts.txt)
+dv_hevc dv84_b.hevc 24 yuv420p10le 3:b-adapt=0
+dv_size=
+dv_mp4 dv84_b.hevc 24 hvc1 "$dv84" dv84_b.mp4 "$setts"
+dv_check dv84_b.mp4 hvc1 4
+# The decoder gives frames in picture order, so their pts must rise; the packets' must not.
+ffprobe -v error -select_streams v:0 -show_entries frame=pts -of default=nw=1:nk=1 dv84_b.mp4 \
+	>dv_pts.txt
+{ [ "$(wc -l <dv_pts.txt)" -eq 48 ] && sort -n -c -u dv_pts.txt; } ||
+	{ echo "error: dv84_b.mp4 frame pts do not rise" >&2; exit 1; }
+ffprobe -v error -select_streams v:0 -show_entries packet=pts -of default=nw=1:nk=1 dv84_b.mp4 \
+	>dv_pts.txt
+if sort -n -c dv_pts.txt 2>/dev/null; then
+	echo "error: dv84_b.mp4 has no B-frames" >&2
+	exit 1
+fi
+rm dv_b.mov dv_pts.txt dv84_b.hevc
 # Refused, a file each: the dv84.mp4 stream with a dvvC of 8.1 (compatibility id 1); the same in
 # a hev1 entry; the same with a NAL unit of type 63 (header 7E 01, an enhancement layer's type)
 # after the last frame's RPU, so in the last sample; and an 8-bit HLG base layer (Main) with the
@@ -316,13 +354,21 @@ for kv in profile=Main pix_fmt=yuv420p; do
 	ffprobe -v error -select_streams v:0 -show_entries stream=profile,pix_fmt -of default=nw=1 \
 		dv84_8bit.mp4 | grep -qx "$kv" || { echo "error: dv84_8bit.mp4 has no $kv" >&2; exit 1; }
 done
-rm p84.json p84.bin dv84.hevc dv84_nal63.hevc dv84_8bit.hevc
+# dv84_720.mp4: the same recipe at 1280x720, for vidcopy's copy to scale: a copy scaled below the
+# 256x144 source is too small for vidgate's score floors.
+dv_size=1280x720
+dv_hevc dv84_720.hevc 24 yuv420p10le
+dv_size=
+dv_mp4 dv84_720.hevc 24 hvc1 "$dv84" dv84_720.mp4
+dv_check dv84_720.mp4 hvc1 4
+rm p84.json p84.bin dv84.hevc dv84_nal63.hevc dv84_8bit.hevc dv84_720.hevc
 
 files="m4.mov m4a.mov hdr.mov pq.mov unspec.mov two_video.mov audio.mov"
 files="$files m4_full.mp4 m4a_full.mp4 m4_8s.mov tapt.mov hdr_boxes.mov"
 files="$files bt601_625.mov bt601_525.mov pq_sei.mov pq_boxes.mov pq_boxes_differ.mov"
 files="$files pq_mdcv_differ.mov aac_v1.mov aac6_v1.mov aac_late.mov raw_v1.mov raw6_v1.mov"
 files="$files tc.mov dv84.mp4 dv84_60.mp4 dv81.mp4 dv84_hev1.mp4 dv84_nal63.mp4 dv84_8bit.mp4"
+files="$files dv84_b.mp4 dv84_720.mp4"
 echo "fixture SHA-256 (tests/fixtures/SHA256SUMS):"
 # shellcheck disable=SC2086
 sha256sum $files
