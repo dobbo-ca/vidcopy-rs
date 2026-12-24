@@ -50,7 +50,8 @@ its fixture stage needs these exact versions too: the Debian packages above and 
 | `pq_boxes.mov` | `pq_sei.mov` with the same values in the entry's `mdcv` and `clli` | the same; the copy's `mdcv` and `clli` equal the source's |
 | `pq_mdcv_differ.mov` | `pq_sei.mov` with an `mdcv` whose minimum luminance is 51 (SEI: 50) and an equal `clli` | `Colour` |
 | `pq_boxes_differ.mov` | `pq_sei.mov` with a `clli` whose MaxFALL is 401 (SEI: 400) | `Colour` |
-| `dv84.mp4` | Dolby Vision 8.4: 256x144 at 24, 48 frames, 10-bit HLG BT.2020 (codes 9, 18, 9), closed GOP of 24, no B-frames, one RPU (NAL 62) per frame from dovi_tool `generate` (dovi-rs `p84.json`: L5 0/0/40/40, L6, four shots of L1, L2 and L8 and two frame edits) and `inject-rpu`; MP4 with an `hvc1` entry, `hvcC` and `dvvC` 8.4 (below) | `dolby_vision_84_copy`, `dolby_vision_scaled`, `depth1_dolby_vision`, `dolby_vision_refused` (mutated) |
+| `dv84.mp4` | Dolby Vision 8.4: 256x144 at 24, 48 frames, 10-bit HLG BT.2020 (codes 9, 18, 9), closed GOP of 24, no B-frames, one RPU (NAL 62) per frame from dovi_tool `generate` (dovi-rs `p84.json`: L5 0/0/40/40, L6, four shots of L1, L2 and L8 and two frame edits) and `inject-rpu`; MP4 with an `hvc1` entry, `hvcC` and `dvvC` 8.4 (below) | `dolby_vision_84_copy`, `depth1_dolby_vision`, `dolby_vision_refused` (mutated) |
+| `dv84_720.mp4` | `dv84.mp4`'s recipe at 1280x720 | `dolby_vision_scaled` |
 | `dv84_60.mp4` | the same at 60 (0.8 s), the third shot starting at frame 31, which the copy drops | `dolby_vision_decimated` |
 | `dv84_b.mp4` | `dv84.mp4`'s recipe with B-frames (x265 `bframes=3:b-adapt=0`); the presentation times come from the same encode muxed to MOV, put on the raw stream by the `setts` bitstream filter | `dolby_vision_b_frames` |
 | `dv81.mp4` | `dv84.mp4`'s stream with a `dvvC` of 8.1 (compatibility id 1) | `dolby_vision_refused` |
@@ -157,8 +158,8 @@ The Dolby Vision copies (`dolby_vision_*`) read each source sample's RPU NAL uni
 dovi-rs, apply the same scene-cut move and L5 scaling by hand, and check every kept frame's last
 metadata OBU: one type 4 per frame, equal to the expected T.35 bytes, and unwrapped equal to the
 expected RPU. `dv84.mp4` copies at 256x144 (48 frames, 10-bit, transfer 18, L5 0/0/40/40);
-`dv84_60.mp4` decimates to 24 frames and moves one scene cut (frame 31's, to frame 32); a
-108-pixel cap scales to 192x108 with L5 0/0/30/30; `dv84_b.mp4` copies as `dv84.mp4`, its
+`dv84_60.mp4` decimates to 24 frames and moves one scene cut (frame 31's, to frame 32);
+`dv84_720.mp4` scales to 640x360 with L5 0/0/20/20; `dv84_b.mp4` copies as `dv84.mp4`, its
 source RPUs, read in presentation order, the same. Each copy's `av01` entry holds `av1C` then the level 1 `dvvC`.
 `dv81.mp4`, `dv84_nal63.mp4` and `dv84_8bit.mp4` are `DolbyVisionProfile`, `dv84_hev1.mp4` is
 `DolbyVision`; `dv84.mp4` with its `dvvC` changed (`dv_md_compression` 1, the Dolby Vision 2 flag,

@@ -2264,23 +2264,19 @@ fn dolby_vision_b_frames() {
     assert_eq!(copy_dvvc(&file), dvvc_l1());
 }
 
-/// The Dolby Vision 8.4 source scaled to 192x108 (kept as `dv84_108.av1.mp4`): L5 0/0/40/40 at
-/// 256x144 becomes 0/0/30/30 on every frame, every other field as the source's.
+/// The 1280x720 Dolby Vision 8.4 source scaled to 640x360 (kept as `dv84_360.av1.mp4`): L5
+/// 0/0/40/40 becomes 0/0/20/20 on every frame, every other field as the source's.
 #[test]
 fn dolby_vision_scaled() {
     let _g = serial();
-    let params = Params {
-        short_side_cap: Some(108),
-        ..cap360()
-    };
-    let (frames, _, file) = check_with("dv84.mp4", "dv84_108", &params, (192, 108), 0);
+    let (frames, _, file) = check_with("dv84_720.mp4", "dv84_360", &cap360(), (640, 360), 1);
     assert_eq!(frames.len(), 48);
-    let rpus = source_rpus(&fixture("dv84.mp4"));
-    let (want, _) = expected(&rpus, &[true; 48], Some(((256, 144), (192, 108))));
+    let rpus = source_rpus(&fixture("dv84_720.mp4"));
+    let (want, _) = expected(&rpus, &[true; 48], Some(((1280, 720), (640, 360))));
     let got = t35s(&frames);
     assert_eq!(got, want);
     for t in &got {
-        assert_eq!(l5_of(&back(t)), Some([0, 0, 30, 30]));
+        assert_eq!(l5_of(&back(t)), Some([0, 0, 20, 20]));
     }
     assert_eq!(copy_dvvc(&file), dvvc_l1());
 }

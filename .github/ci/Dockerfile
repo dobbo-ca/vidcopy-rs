@@ -177,7 +177,7 @@ COPY --from=fixtures /fixtures /fixtures
 COPY --from=pipeline /out /out
 RUN mkdir /report \
     && for c in "dv84.mp4 dv84.av1.mp4 360" "dv84_60.mp4 dv84_60.av1.mp4 360" \
-                "dv84.mp4 dv84_108.av1.mp4 108" \
+                "dv84_720.mp4 dv84_360.av1.mp4 360" \
                 "dv84.mp4 dv84_h1.av1.mp4 360" "dv84_b.mp4 dv84_b.av1.mp4 360"; do \
          set -- $c; \
          vidcopy_check "/fixtures/$1" "/out/$2" "$3" >> /report/gate.txt \

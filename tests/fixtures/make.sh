@@ -244,9 +244,9 @@ EOF
 dovi_tool generate -j p84.json -o p84.bin
 hlg=colorprim=bt2020:transfer=arib-std-b67:colormatrix=bt2020nc:range=limited
 ffhlg="-color_primaries bt2020 -color_trc arib-std-b67 -colorspace bt2020nc -color_range tv"
-# dv_bl RATE PIX_FMT BFRAMES FORMAT OUT: the base layer.
+# dv_bl RATE PIX_FMT BFRAMES FORMAT OUT: the base layer, at dv_size when that is set.
 dv_bl() {
-	ff -f lavfi -i testsrc2=size=256x144:rate="$1" -frames:v 48 -pix_fmt "$2" \
+	ff -f lavfi -i testsrc2=size="${dv_size:-256x144}":rate="$1" -frames:v 48 -pix_fmt "$2" \
 		-c:v libx265 -preset fast $ffhlg \
 		-x265-params "$one:$hlg:keyint=24:min-keyint=24:open-gop=0:scenecut=0:bframes=$3" \
 		-flags:v +bitexact -f "$4" "$5"
@@ -351,14 +351,21 @@ for kv in profile=Main pix_fmt=yuv420p; do
 	ffprobe -v error -select_streams v:0 -show_entries stream=profile,pix_fmt -of default=nw=1 \
 		dv84_8bit.mp4 | grep -qx "$kv" || { echo "error: dv84_8bit.mp4 has no $kv" >&2; exit 1; }
 done
-rm p84.json p84.bin dv84.hevc dv84_nal63.hevc dv84_8bit.hevc
+# dv84_720.mp4: the same recipe at 1280x720, for vidcopy's copy to scale: a copy scaled below the
+# 256x144 source is too small for vidgate's score floors.
+dv_size=1280x720
+dv_hevc dv84_720.hevc 24 yuv420p10le
+dv_size=
+dv_mp4 dv84_720.hevc 24 hvc1 "$dv84" dv84_720.mp4
+dv_check dv84_720.mp4 hvc1 4
+rm p84.json p84.bin dv84.hevc dv84_nal63.hevc dv84_8bit.hevc dv84_720.hevc
 
 files="m4.mov m4a.mov hdr.mov pq.mov unspec.mov two_video.mov audio.mov"
 files="$files m4_full.mp4 m4a_full.mp4 m4_8s.mov tapt.mov hdr_boxes.mov"
 files="$files bt601_625.mov bt601_525.mov pq_sei.mov pq_boxes.mov pq_boxes_differ.mov"
 files="$files pq_mdcv_differ.mov aac_v1.mov aac6_v1.mov aac_late.mov raw_v1.mov raw6_v1.mov"
 files="$files tc.mov dv84.mp4 dv84_60.mp4 dv81.mp4 dv84_hev1.mp4 dv84_nal63.mp4 dv84_8bit.mp4"
-files="$files dv84_b.mp4"
+files="$files dv84_b.mp4 dv84_720.mp4"
 echo "fixture SHA-256 (tests/fixtures/SHA256SUMS):"
 # shellcheck disable=SC2086
 sha256sum $files
