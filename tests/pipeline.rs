@@ -1299,9 +1299,11 @@ fn m4a_full_audio_and_raw_boxes() {
 }
 
 /// `m4a_full.mp4` with a second audio track, as an iPhone spatial audio video has one: the AAC
-/// `trak` again with id 9 and the entry type `apac` (no real `apac` file is at hand, and nothing
-/// reads the entry or the samples), and a `fall` reference from the AAC track to it.
-fn with_apac(src: &[u8]) -> Vec<u8> {
+/// `trak` again with id 9, the entry type `apac` and no `esds` (no real `apac` file is at hand,
+/// and only the entry's version is read). Without `apac_first` it follows the AAC track, which has
+/// a `fall` reference to it; with it, the layout reported for camera files: the `apac` track comes
+/// first and has the `fall` reference to the AAC track.
+fn with_apac(src: &[u8], apac_first: bool) -> Vec<u8> {
     let size = |f: &[u8], p: usize| u32::from_be_bytes(f[p..p + 4].try_into().unwrap()) as usize;
     let find = |f: &[u8], k: &[u8; 4]| f.windows(4).position(|w| w == k).unwrap();
     let mut moov = 0;
@@ -1321,14 +1323,23 @@ fn with_apac(src: &[u8]) -> Vec<u8> {
     let mut apac = aac.clone();
     let tkhd = find(&apac, b"tkhd");
     assert_eq!(apac[tkhd + 4], 0, "tkhd version");
+    let aac_id = apac[tkhd + 16..tkhd + 20].to_vec();
     apac[tkhd + 16..tkhd + 20].copy_from_slice(&9u32.to_be_bytes());
     let entry = find(&apac, b"mp4a");
     apac[entry..entry + 4].copy_from_slice(b"apac");
-    aac.extend_from_slice(&boxed(b"tref", &boxed(b"fall", &9u32.to_be_bytes())));
-    let n = aac.len() as u32;
-    aac[..4].copy_from_slice(&n.to_be_bytes());
+    let esds = find(&apac, b"esds");
+    apac[esds..esds + 4].copy_from_slice(b"dapa");
+    let (referrer, id) = if apac_first {
+        (&mut apac, aac_id)
+    } else {
+        (&mut aac, 9u32.to_be_bytes().to_vec())
+    };
+    referrer.extend_from_slice(&boxed(b"tref", &boxed(b"fall", &id)));
+    let n = referrer.len() as u32;
+    referrer[..4].copy_from_slice(&n.to_be_bytes());
+    let traks = if apac_first { [apac, aac] } else { [aac, apac] };
     let mut out = src.to_vec();
-    out.splice(at..at + old_len, [aac, apac].concat());
+    out.splice(at..at + old_len, traks.concat());
     let n = (out.len() - moov) as u32;
     out[moov..moov + 4].copy_from_slice(&n.to_be_bytes());
     out
@@ -1336,15 +1347,36 @@ fn with_apac(src: &[u8]) -> Vec<u8> {
 
 #[test]
 fn apac_track_is_copied() {
+    check_apac_copy(false);
+}
+
+#[test]
+fn apac_first_track_is_copied() {
+    check_apac_copy(true);
+}
+
+#[test]
+fn apac_version_2_refused() {
     let _g = serial();
-    let src = with_apac(&fixture("m4a_full.mp4"));
+    let mut src = with_apac(&fixture("m4a_full.mp4"), true);
+    // The version is 12 bytes after the entry type.
+    let entry = src.windows(4).position(|w| w == b"apac").unwrap();
+    src[entry + 12..entry + 14].copy_from_slice(&2u16.to_be_bytes());
+    let refused = Error::Unsupported(Unsupported::AudioCodec("apac version"));
+    assert_eq!(copy(&src, &cap360()).err(), Some(refused));
+}
+
+fn check_apac_copy(apac_first: bool) {
+    let _g = serial();
+    let src = with_apac(&fixture("m4a_full.mp4"), apac_first);
     let file = copy(&src, &cap360()).unwrap();
     let cancel = AtomicBool::new(false);
     let lim = isobmff::Limits::default();
     let s = isobmff::parse_movie(&src, &lim, &cancel).unwrap();
     let c = isobmff::parse_movie(&file, &lim, &cancel).unwrap();
     assert_eq!(trefs(&file, &c), trefs(&src, &s), "tref");
-    let sounds = |m: &isobmff::Movie, f: &[u8]| -> Vec<(u32, Vec<u8>, Vec<Vec<u8>>)> {
+    type Sound = (u32, u32, Vec<u8>, Vec<Vec<u8>>);
+    let sounds = |m: &isobmff::Movie, f: &[u8]| -> Vec<Sound> {
         let walk = |t: &isobmff::Track| -> Vec<Vec<u8>> {
             t.samples(Cursor::new(f), &lim, &cancel)
                 .map(|x| bytes(f, x.unwrap().range).to_vec())
@@ -1353,13 +1385,21 @@ fn apac_track_is_copied() {
         m.tracks
             .iter()
             .filter(|t| &t.handler.0 == b"soun")
-            .map(|t| (t.id, bytes(f, t.entries[0].range).to_vec(), walk(t)))
+            .map(|t| {
+                let entry = bytes(f, t.entries[0].range).to_vec();
+                (t.id, t.flags, entry, walk(t))
+            })
             .collect()
     };
     let (ss, cs) = (sounds(&s, &src), sounds(&c, &file));
     assert_eq!(cs, ss);
-    let kinds: Vec<&[u8]> = cs.iter().map(|(_, entry, _)| &entry[4..8]).collect();
-    assert_eq!(kinds, [b"mp4a", b"apac"]);
+    let kinds: Vec<&[u8]> = cs.iter().map(|(_, _, entry, _)| &entry[4..8]).collect();
+    let mut want = [b"mp4a", b"apac"];
+    if apac_first {
+        want.reverse();
+        assert_eq!(cs[0].1 & 1, 1, "apac enabled");
+    }
+    assert_eq!(kinds, want);
 }
 
 /// `file` with the bytes of the box `e` (the audio sample entry) replaced by `new`, and the size of

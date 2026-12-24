@@ -133,7 +133,7 @@ exactly; `colr` is `nclx` from the VUI; for a Dolby Vision source a `dvvC` comes
 the `av1C` (Dolby Vision, below).
 
 Audio samples keep their bytes, durations and flags (`WriteSample::copy`); the `mp4a` or `apac`
-entry (an `apac` entry is not read), `hdlr` and `sgpd` boxes are copied byte for byte, and the `smhd` balance is kept. The audio edit list
+entry (of an `apac` entry only the version is read; 0 and 1 are copied), `hdlr` and `sgpd` boxes are copied byte for byte, and the `smhd` balance is kept. The audio edit list
 is the source's: at most an empty edit (a lead of more than 0 ticks, kept as it is) and one edit of
 the source's `media_time` and `segment_duration` (0 stays 0), as the isobmff writer makes it; the
 samples keep their decode times. An edit that ends a movie tick or more
@@ -265,7 +265,7 @@ no crate's error maps to it). Each crate's error maps as follows.
 | | `Unsupported("track entries")`; `Unsupported("track entry")` | `Unsupported(SampleEntryBox)`; `Unsupported(TrackType)` |
 | | `Unsupported("timing...")` | `Unsupported(Timing(detail))` |
 | | `Unsupported("tapt")` | `Unsupported(ApertureBox)` |
-| | `Unsupported` `"sample entry"`, `"sample entries"`, `"wave"`, `"chan"` (a `chan` whose channel order differs from the `esds`), or starting `"mp4a "` (`"mp4a version"`, `"mp4a size"`, `"mp4a vendor"`, `"mp4a rate"` and the like: a QuickTime entry the writer cannot write as version 0) | `Unsupported(AudioCodec(detail))`, the isobmff string |
+| | `Unsupported` `"sample entry"`, `"sample entries"`, `"wave"`, `"chan"` (a `chan` whose channel order differs from the `esds`), or starting `"mp4a "` (`"mp4a version"`, `"mp4a size"`, `"mp4a vendor"`, `"mp4a rate"` and the like: a QuickTime entry the writer cannot write as version 0), `"apac version"` (sound description version 2 or higher) or `"apac stsd version"` (an `apac` entry in an `stsd` of a version other than 0) | `Unsupported(AudioCodec(detail))`, the isobmff string |
 | | `Unsupported` `"sdtp"`, `"padb"`, `"stdp"`, `"subs"`, `"stps"`, `"stsh"`, `"saiz"`, `"saio"`, `"fragment sample groups"`, `"group index"` | `Unsupported(SampleTable)` |
 | | any other `Unsupported`; `UnknownFormat`, `NoMeta`, `NoMoov`, `NoSuchItem` | `Unsupported(Container)` |
 | | `LimitExceeded`, `OutOfMemory` | `LimitExceeded` |
