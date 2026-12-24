@@ -9,7 +9,7 @@ encodes with av1-rs. A separately written verifier, vidgate-rs, will check every
 source.
 
 Status: first release in progress. `encode_av1` copies an HEVC source with one video track to
-AV1, with its AAC (`mp4a`) audio, timed metadata (`mebx`) and time code (`tmcd`) tracks copied sample for sample, the `tref` of every track and its raw metadata boxes
+AV1, with its AAC (`mp4a`) and Apple Positional Audio (`apac`) audio, timed metadata (`mebx`) and time code (`tmcd`) tracks copied sample for sample, the `tref` of every track and its raw metadata boxes
 (`udta`, `meta`, `uuid`) byte for byte and its `tapt` scaled. Other tracks and codecs, raw boxes isobmff cannot place, other top-level, `moov` or audio-track boxes and `iloc` file
 offsets fail closed with an `Unsupported` code (docs/pipeline.md, Probe); the boxes inside the
 video track that the re-encode rebuilds are not carried over. The video is coded with key and

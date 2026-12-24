@@ -3,7 +3,7 @@
 The AV1 copy reads the source with isobmff-rs, decodes it with hevc-rs, scales it with
 yuvscale-rs, encodes it with av1-rs and writes a fragmented MP4 with isobmff-rs. The call is
 `encode_av1(src, av1_body, &Params, &Limits, &cancel) -> Result<Copied, Error>`. The copy has
-the AV1 video, every AAC (`mp4a`) audio, timed metadata (`mebx`) and time code (`tmcd`) track
+the AV1 video, every AAC (`mp4a`) and Apple Positional Audio (`apac`) audio, timed metadata (`mebx`) and time code (`tmcd`) track
 of the source copied sample for sample, the `tref` of every track, the raw
 metadata boxes (`udta`, `meta`, `uuid`) byte for byte, and the video `tapt` scaled. A Dolby
 Vision 8.4 source gives an AV1 Dolby Vision 10.4 copy (Dolby Vision, below). The probe
@@ -13,8 +13,8 @@ Vision 8.4 source gives an AV1 Dolby Vision 10.4 copy (Dolby Vision, below). The
 ## Dependencies
 
 The five crates are git dependencies pinned by `rev` (`Cargo.toml`); the only crates.io crate in
-the tree is `rayon`, through yuvscale. hevc-rs and av1-rs pin the same isobmff-rs rev, so the
-tree holds one isobmff copy and a demux fix reaches every crate at once. av1-rs is built with
+the tree is `rayon`, through yuvscale. hevc-rs and av1-rs pin an older isobmff-rs rev, so the
+tree holds two isobmff copies and a demux fix needs a pin bump in each of them. av1-rs is built with
 its `unstable-video` feature, the video encoder (`VideoEncoder`), whose API may change in any
 av1-rs release; the rev pin holds it. dovi-rs (Dolby Vision RPUs, no dependencies) is pinned at
 the same rev as vidgate-rs's, so the copy and its gate read RPUs with the same code; a bump
@@ -69,7 +69,7 @@ One reader serves every walk; nothing grows with the length of the source.
    scale (yuvscale), `min(8, max(1, T - d))` encode (av1).
 2. Probe: `read_movie`, then the checks of Probe (below). Each audio, timed metadata and time
    code track is read, in source order, by isobmff `CopiedTrack::read`, which refuses what it
-   cannot copy (Errors, below), then the `esds` of each audio track is read (Probe, below), and
+   cannot copy (Errors, below), then the `esds` of each `mp4a` track is read (Probe, below), and
    the raw boxes and the `tref` of every track by `RawHead::read`. Then the sample entry children,
    the `hvcC` SPS (4:2:0, 8 or 10 bits, Main, Main 10, Main Intra or Main 10 Intra, a VUI with
    allowed colour codes that the entry's `colr` agrees with, the entry's width and height, a
@@ -132,8 +132,8 @@ entry keeps `pasp`, `mdcv`, `clli`, `amve` whole; `clap` and the `tkhd` size are
 exactly; `colr` is `nclx` from the VUI; for a Dolby Vision source a `dvvC` comes straight after
 the `av1C` (Dolby Vision, below).
 
-Audio samples keep their bytes, durations and flags (`WriteSample::copy`); the `mp4a` entry,
-`hdlr` and `sgpd` boxes are copied byte for byte, and the `smhd` balance is kept. The audio edit list
+Audio samples keep their bytes, durations and flags (`WriteSample::copy`); the `mp4a` or `apac`
+entry (of an `apac` entry only the version is read; 0 and 1 are copied), `hdlr` and `sgpd` boxes are copied byte for byte, and the `smhd` balance is kept. The audio edit list
 is the source's: at most an empty edit (a lead of more than 0 ticks, kept as it is) and one edit of
 the source's `media_time` and `segment_duration` (0 stays 0), as the isobmff writer makes it; the
 samples keep their decode times. An edit that ends a movie tick or more
@@ -265,7 +265,7 @@ no crate's error maps to it). Each crate's error maps as follows.
 | | `Unsupported("track entries")`; `Unsupported("track entry")` | `Unsupported(SampleEntryBox)`; `Unsupported(TrackType)` |
 | | `Unsupported("timing...")` | `Unsupported(Timing(detail))` |
 | | `Unsupported("tapt")` | `Unsupported(ApertureBox)` |
-| | `Unsupported` `"sample entry"`, `"sample entries"`, `"wave"`, `"chan"` (a `chan` whose channel order differs from the `esds`), or starting `"mp4a "` (`"mp4a version"`, `"mp4a size"`, `"mp4a vendor"`, `"mp4a rate"` and the like: a QuickTime entry the writer cannot write as version 0) | `Unsupported(AudioCodec(detail))`, the isobmff string |
+| | `Unsupported` `"sample entry"`, `"sample entries"`, `"wave"`, `"chan"` (a `chan` whose channel order differs from the `esds`), or starting `"mp4a "` (`"mp4a version"`, `"mp4a size"`, `"mp4a vendor"`, `"mp4a rate"` and the like: a QuickTime entry the writer cannot write as version 0), `"apac version"` (sound description version 2 or higher) or `"apac stsd version"` (an `apac` entry in an `stsd` of a version other than 0) | `Unsupported(AudioCodec(detail))`, the isobmff string |
 | | `Unsupported` `"sdtp"`, `"padb"`, `"stdp"`, `"subs"`, `"stps"`, `"stsh"`, `"saiz"`, `"saio"`, `"fragment sample groups"`, `"group index"` | `Unsupported(SampleTable)` |
 | | any other `Unsupported`; `UnknownFormat`, `NoMeta`, `NoMoov`, `NoSuchItem` | `Unsupported(Container)` |
 | | `LimitExceeded`, `OutOfMemory` | `LimitExceeded` |
