@@ -10,7 +10,11 @@ RUN mkdir src tests && touch src/lib.rs tests/pipeline.rs && cargo fetch --locke
 ENV CARGO_NET_OFFLINE=true
 
 FROM toolchain AS src
-COPY . .
+# Only what cargo reads, so a change to anything else keeps the steps below cached.
+COPY rust-toolchain.toml ./
+COPY src/ src/
+COPY tests/*.rs tests/
+COPY tests/fuzz/ tests/fuzz/
 
 # The checks run in the build, so a red check fails the build; a rerun of the same source is a
 # BuildKit cache hit. The target dir is a cache mount, shared by every branch: sharing=locked lets
@@ -70,6 +74,7 @@ RUN --mount=type=cache,id=vidcopy-target,sharing=locked,target=/src/target \
     && cargo test --release --locked --features fixtures --test pipeline -- --nocapture
 # Byte gate: the copies must not change by accident. A change that means to change them updates
 # tests/copies.sha256 from the diff this step prints.
+COPY tests/copies.sha256 tests/
 RUN cd /out && sha256sum *.av1.mp4 | diff -u /src/tests/copies.sha256 -
 
 # ssimulacra2 from libjxl v0.11.2 (BSD-3-Clause, commit 332feb17d173), the score of the quality

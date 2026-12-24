@@ -81,7 +81,8 @@ the recipe or the pinned packages change on purpose, copy those lines into `SHA2
 
 The `pipeline` stage builds with the `fixtures` feature (the `[[test]]` needs it, so a plain
 `cargo test` skips it) and runs `tests/pipeline.rs` in release with `VIDCOPY_FIXTURES` set. The
-tests run one at a time (a counting global allocator measures the peak heap). The checks stay
+tests run in parallel, except that a test that reads the peak heap (a counting global allocator)
+runs alone. The checks stay
 structural (vidgate-rs is the real gate): the copy parses back with isobmff, fragmented, with as
 many tracks as the source and one `av01` track; its sample count is the kept count of
 `rate::plan` over the source; `dts[i] - dts[0]` equals the kept `pts[i] - pts[0]`, `cto` 0;
@@ -121,13 +122,13 @@ The `unspec.mov` video entry with 4 zero bytes after its last child (Apple's Qui
 terminator) copies; with `00 00 00 01`, or 1, 3, 5 or 7 zero bytes, it is `SampleEntryBox`.
 Cancel set when the copy seeks to the third video sample of `m4_full.mp4` is `Cancelled`. The peak heap of the `m4.mov` and `m4_8s.mov`
 copies (body to a buffer reserved up front) is within 10%, and the 8 s copy has 4 fragments.
-A copy of `m4_8s.mov` through `encode_av1_capped` (a `fixtures`-feature function, hidden from
-the docs, that sets av1's rate cap to 1,000 bytes a second) is `Unsupported(RateCap)` and stops
+A copy of `m4_8s.mov` through `encode_av1_with` (a `fixtures`-feature function, hidden from
+the docs, that sets the speed and the rate cap, or no rate cap, for data runs) with the rate cap
+at 1,000 bytes a second is `Unsupported(RateCap)` and stops
 early: nothing is written to the body (the writer is made only when the first frame passes, and
 it writes a fragment only at a cut, the first at 2 s, or at the end), and a reader counting the
 bytes the copy reads shows less than half the source read (a whole copy reads every sample).
-`encode_av1_with` (a `fixtures`-feature function, hidden from the docs, that sets the speed and
-the rate cap, or no rate cap, for data runs) at `Speed::Fast` with no cap gives the same copy of
+`encode_av1_with` at `Speed::Fast` with no cap gives the same copy of
 `m4_8s.mov` as `encode_av1_unchecked`, and with a cap of 1,000 bytes a second is
 `Unsupported(RateCap)`. With no cap it also skips the byte check of `cap.rs`, so a copy over the
 level's bitrate runs to the end, up to the writer's 32 MiB share for one 2 s fragment (67 to 130
