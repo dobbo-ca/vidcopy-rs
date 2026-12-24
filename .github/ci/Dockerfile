@@ -68,6 +68,9 @@ ENV VIDCOPY_FIXTURES=/fixtures VIDCOPY_OUT=/out
 RUN --mount=type=cache,id=vidcopy-target,sharing=locked,target=/src/target \
     find src tests -type f -exec touch {} + \
     && cargo test --release --locked --features fixtures --test pipeline -- --nocapture
+# Byte gate: the copies must not change by accident. A change that means to change them updates
+# tests/copies.sha256 from the diff this step prints.
+RUN cd /out && sha256sum *.av1.mp4 | diff -u /src/tests/copies.sha256 -
 
 # ssimulacra2 from libjxl v0.11.2 (BSD-3-Clause, commit 332feb17d173), the score of the quality
 # measurement (CI only, never linked into the crate). Only that tool is built, static, with
