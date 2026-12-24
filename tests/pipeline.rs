@@ -2250,7 +2250,7 @@ fn dolby_vision_decimated() {
 #[test]
 fn dolby_vision_b_frames() {
     let _g = serial();
-    let (frames, _, file) = check("dv84_b.mp4", (256, 144), 0);
+    let (frames, _, file) = check("dv84_b.mp4", (640, 360), 1);
     assert_eq!(frames.len(), 48);
     let src = fixture("dv84_b.mp4");
     let decode: Vec<i64> = video_samples(&src).iter().map(|s| s.pts()).collect();

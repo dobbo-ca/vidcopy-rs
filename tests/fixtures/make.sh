@@ -303,7 +303,9 @@ rm dv84_60.hevc p84_60.json p84_60.bin
 # dv84_b.mp4: the dv84.mp4 recipe with B-frames. Raw HEVC carries no presentation times, so they
 # are read from the same x265 encode muxed straight to MOV, and setts gives them to the raw
 # stream: packet n gets the rank of its pts, and a dts that runs `d` frames behind. The bitstream
-# filter list is split at commas, so the lookup uses not() alone.
+# filter list is split at commas, so the lookup uses not() alone. 640x360: at 256x144 its copy is
+# below vidgate's score floors.
+dv_size=640x360
 dv_bl 24 yuv420p10le 3:b-adapt=0 mov dv_b.mov
 ffprobe -v error -select_streams v:0 -show_entries packet=pts -of default=nw=1:nk=1 dv_b.mov \
 	>dv_pts.txt
@@ -312,6 +314,7 @@ setts=$(sort -n dv_pts.txt | awk '
 	{ n = FNR - 1; p = rank[$1]; e = e "+not(N-" n ")*" p; if (n - p > d) d = n - p }
 	END { printf "setts=pts=(0%s)/24/TB:dts=(N-%d)/24/TB", e, d }' - dv_pts.txt)
 dv_hevc dv84_b.hevc 24 yuv420p10le 3:b-adapt=0
+dv_size=
 dv_mp4 dv84_b.hevc 24 hvc1 "$dv84" dv84_b.mp4 "$setts"
 dv_check dv84_b.mp4 hvc1 4
 # The decoder gives frames in picture order, so their pts must rise; the packets' must not.
