@@ -124,7 +124,8 @@ echo "$ver" | awk -F. '{ exit !($1 > 1 || ($1 == 1 && $2 >= 2)) }' \
 	|| { echo "libdav1d '$ver' is below 1.2.0"; exit 1; }
 echo "dovi libdav1d $ver"
 
-for row in "dv84.mp4 dv84.av1.mp4 48" "dv84_60.mp4 dv84_60.av1.mp4 24" "dv84.mp4 dv84_72.av1.mp4 48" "dv84.mp4 dv84_h1.av1.mp4 48"; do
+for row in "dv84.mp4 dv84.av1.mp4 48" "dv84_60.mp4 dv84_60.av1.mp4 24" "dv84.mp4 dv84_108.av1.mp4 48" "dv84.mp4 dv84_h1.av1.mp4 48" \
+	"dv84_b.mp4 dv84_b.av1.mp4 48"; do
 	set -- $row
 	src=$fixtures/$1 copy=$out/$2 n=$3
 	stream_check "$copy"

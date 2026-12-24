@@ -2057,11 +2057,18 @@ fn rpu_nal(file: &[u8], s: &isobmff::Sample) -> (usize, usize) {
     panic!("no RPU");
 }
 
+/// The video samples of `src` in presentation order.
+fn presented(src: &[u8]) -> Vec<isobmff::Sample> {
+    let mut samples = video_samples(src);
+    samples.sort_by_key(|s| s.pts());
+    samples
+}
+
 /// The RPU of every video sample of the Dolby Vision source `src`, in presentation order.
 fn source_rpus(src: &[u8]) -> Vec<Vec<u8>> {
     let cancel = AtomicBool::new(false);
     let mut out = Vec::new();
-    for s in video_samples(src) {
+    for s in presented(src) {
         let (at, n) = rpu_nal(src, &s);
         let p = dovi::hevc::rpu_from_nal(&src[at..at + n], &dovi::Limits::default(), &cancel);
         out.push(p.unwrap());
@@ -2073,7 +2080,7 @@ fn source_rpus(src: &[u8]) -> Vec<Vec<u8>> {
 fn kept_mask(src: &[u8], params: &Params) -> Vec<bool> {
     let want = kept(src, params);
     let mut mask = Vec::new();
-    for s in video_samples(src) {
+    for s in presented(src) {
         mask.push(want.contains(&s.pts()));
     }
     mask
@@ -2223,7 +2230,7 @@ fn dolby_vision_84_copy() {
 }
 
 /// The 60 fps Dolby Vision source copied at 30: each kept frame's RPU, with the scene cuts of
-/// the dropped frames moved to the next kept frame. Prints the number of cuts moved.
+/// the dropped frames moved to the next kept frame: one, the shot that starts at frame 31.
 #[test]
 fn dolby_vision_decimated() {
     let _g = serial();
@@ -2233,28 +2240,44 @@ fn dolby_vision_decimated() {
     let src = fixture(name);
     let mask = kept_mask(&src, &cap360());
     let (want, moved) = expected(&source_rpus(&src), &mask, None);
-    eprintln!("dolby vision {name}: scene cuts moved {moved}");
+    assert_eq!(moved, 1, "scene cuts moved");
     assert_eq!(t35s(&frames), want);
     assert_eq!(copy_dvvc(&file), dvvc_l1());
 }
 
-/// The Dolby Vision 8.4 source scaled to 128x72 (kept as `dv84_72.av1.mp4`): L5 0/0/40/40 at
-/// 256x144 becomes 0/0/20/20 on every frame, every other field as the source's.
+/// The Dolby Vision 8.4 source with B-frames: the RPUs pair with the frames in presentation
+/// order, the same RPU a frame as `dv84.mp4`.
+#[test]
+fn dolby_vision_b_frames() {
+    let _g = serial();
+    let (frames, _, file) = check("dv84_b.mp4", (256, 144), 0);
+    assert_eq!(frames.len(), 48);
+    let src = fixture("dv84_b.mp4");
+    let decode: Vec<i64> = video_samples(&src).iter().map(|s| s.pts()).collect();
+    assert!(!decode.is_sorted(), "no B-frames");
+    let rpus = source_rpus(&src);
+    assert_eq!(rpus, source_rpus(&fixture("dv84.mp4")));
+    assert_eq!(t35s(&frames), expected(&rpus, &[true; 48], None).0);
+    assert_eq!(copy_dvvc(&file), dvvc_l1());
+}
+
+/// The Dolby Vision 8.4 source scaled to 192x108 (kept as `dv84_108.av1.mp4`): L5 0/0/40/40 at
+/// 256x144 becomes 0/0/30/30 on every frame, every other field as the source's.
 #[test]
 fn dolby_vision_scaled() {
     let _g = serial();
     let params = Params {
-        short_side_cap: Some(72),
+        short_side_cap: Some(108),
         ..cap360()
     };
-    let (frames, _, file) = check_with("dv84.mp4", "dv84_72", &params, (128, 72), 0);
+    let (frames, _, file) = check_with("dv84.mp4", "dv84_108", &params, (192, 108), 0);
     assert_eq!(frames.len(), 48);
     let rpus = source_rpus(&fixture("dv84.mp4"));
-    let (want, _) = expected(&rpus, &[true; 48], Some(((256, 144), (128, 72))));
+    let (want, _) = expected(&rpus, &[true; 48], Some(((256, 144), (192, 108))));
     let got = t35s(&frames);
     assert_eq!(got, want);
     for t in &got {
-        assert_eq!(l5_of(&back(t)), Some([0, 0, 20, 20]));
+        assert_eq!(l5_of(&back(t)), Some([0, 0, 30, 30]));
     }
     assert_eq!(copy_dvvc(&file), dvvc_l1());
 }
