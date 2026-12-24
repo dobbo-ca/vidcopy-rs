@@ -104,7 +104,7 @@ pub enum Unsupported {
     /// entry) and time code (`tmcd` with a `tmcd` entry) tracks.
     TrackType,
     /// An audio sample entry the copy does not carry, with the reason: `"sample entry"` (not
-    /// `mp4a`), `"sample entries"` (not one), `"wave"` (a `wave` in a version 0 entry), `"chan"`
+    /// `mp4a` or `apac`), `"sample entries"` (not one), `"wave"` (a `wave` in a version 0 entry), `"chan"`
     /// (a `chan` whose channel order differs from the `esds` channel configuration),
     /// `"mp4a ..."` (a QuickTime entry that cannot be written as version 0, or a short entry) or
     /// `"esds"` (no `esds` that reads to the audio object type; `docs/pipeline.md`, Probe).

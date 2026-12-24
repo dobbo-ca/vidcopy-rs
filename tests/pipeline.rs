@@ -1298,6 +1298,70 @@ fn m4a_full_audio_and_raw_boxes() {
     audio_and_raw("m4a_full.mp4", 60, 1);
 }
 
+/// `m4a_full.mp4` with a second audio track, as an iPhone spatial audio video has one: the AAC
+/// `trak` again with id 9 and the entry type `apac` (no real `apac` file is at hand, and nothing
+/// reads the entry or the samples), and a `fall` reference from the AAC track to it.
+fn with_apac(src: &[u8]) -> Vec<u8> {
+    let size = |f: &[u8], p: usize| u32::from_be_bytes(f[p..p + 4].try_into().unwrap()) as usize;
+    let find = |f: &[u8], k: &[u8; 4]| f.windows(4).position(|w| w == k).unwrap();
+    let mut moov = 0;
+    while &src[moov + 4..moov + 8] != b"moov" {
+        moov += size(src, moov);
+    }
+    assert_eq!(moov + size(src, moov), src.len(), "moov is last");
+    let mut p = moov + 8;
+    let (at, mut aac) = loop {
+        let trak = &src[p..p + size(src, p)];
+        if &trak[4..8] == b"trak" && trak.windows(4).any(|w| w == b"soun") {
+            break (p, trak.to_vec());
+        }
+        p += trak.len();
+    };
+    let old_len = aac.len();
+    let mut apac = aac.clone();
+    let tkhd = find(&apac, b"tkhd");
+    assert_eq!(apac[tkhd + 4], 0, "tkhd version");
+    apac[tkhd + 16..tkhd + 20].copy_from_slice(&9u32.to_be_bytes());
+    let entry = find(&apac, b"mp4a");
+    apac[entry..entry + 4].copy_from_slice(b"apac");
+    aac.extend_from_slice(&boxed(b"tref", &boxed(b"fall", &9u32.to_be_bytes())));
+    let n = aac.len() as u32;
+    aac[..4].copy_from_slice(&n.to_be_bytes());
+    let mut out = src.to_vec();
+    out.splice(at..at + old_len, [aac, apac].concat());
+    let n = (out.len() - moov) as u32;
+    out[moov..moov + 4].copy_from_slice(&n.to_be_bytes());
+    out
+}
+
+#[test]
+fn apac_track_is_copied() {
+    let _g = serial();
+    let src = with_apac(&fixture("m4a_full.mp4"));
+    let file = copy(&src, &cap360()).unwrap();
+    let cancel = AtomicBool::new(false);
+    let lim = isobmff::Limits::default();
+    let s = isobmff::parse_movie(&src, &lim, &cancel).unwrap();
+    let c = isobmff::parse_movie(&file, &lim, &cancel).unwrap();
+    assert_eq!(trefs(&file, &c), trefs(&src, &s), "tref");
+    let sounds = |m: &isobmff::Movie, f: &[u8]| -> Vec<(u32, Vec<u8>, Vec<Vec<u8>>)> {
+        let walk = |t: &isobmff::Track| -> Vec<Vec<u8>> {
+            t.samples(Cursor::new(f), &lim, &cancel)
+                .map(|x| bytes(f, x.unwrap().range).to_vec())
+                .collect()
+        };
+        m.tracks
+            .iter()
+            .filter(|t| &t.handler.0 == b"soun")
+            .map(|t| (t.id, bytes(f, t.entries[0].range).to_vec(), walk(t)))
+            .collect()
+    };
+    let (ss, cs) = (sounds(&s, &src), sounds(&c, &file));
+    assert_eq!(cs, ss);
+    let kinds: Vec<&[u8]> = cs.iter().map(|(_, entry, _)| &entry[4..8]).collect();
+    assert_eq!(kinds, [b"mp4a", b"apac"]);
+}
+
 /// `file` with the bytes of the box `e` (the audio sample entry) replaced by `new`, and the size of
 /// every box around it corrected. The media data must not move: `moov` is last, or the file is
 /// fragmented with offsets from each `moof`.

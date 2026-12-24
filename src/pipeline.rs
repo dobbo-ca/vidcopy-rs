@@ -120,7 +120,7 @@ const UNIT: Error = Error::Malformed("av1 unit");
 /// A copy that saves less than 20% of the source file's bytes is `Err(KeepOriginal)` after it
 /// is written (`keep_check`): the caller discards the body and keeps the original.
 ///
-/// The source has one HEVC video track and any number of audio (`mp4a`), timed metadata
+/// The source has one HEVC video track and any number of audio (`mp4a`, `apac`), timed metadata
 /// (`mebx`) and time code (`tmcd`) tracks, which isobmff copies byte for byte when it can
 /// (`CopiedTrack`), in source order; any other track is `TrackType`. The raw metadata boxes
 /// (`udta`, `meta`, `uuid`) and the `tref` of every track are copied byte for byte where isobmff
@@ -287,8 +287,9 @@ fn encode<R: Read + Seek, W: Write>(
         .iter()
         .map(|t| {
             let c = CopiedTrack::read(&movie, t, sh, &demux, cancel)?;
-            // The entry an audio copy carries, one whole `mp4a` box of version 0.
-            if &t.handler.0 == b"soun" {
+            // The entry an AAC copy carries, one whole `mp4a` box of version 0; an `apac`
+            // entry is the source's and is not read.
+            if c.entry().get(4..8) == Some(&b"mp4a"[..]) {
                 mp4a_esds(c.entry()).ok_or(ESDS)?;
             }
             Ok(c)
