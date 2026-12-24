@@ -2256,7 +2256,10 @@ fn dolby_vision_b_frames() {
     let decode: Vec<i64> = video_samples(&src).iter().map(|s| s.pts()).collect();
     assert!(!decode.is_sorted(), "no B-frames");
     let rpus = source_rpus(&src);
-    assert_eq!(rpus, source_rpus(&fixture("dv84.mp4")));
+    // Zero bytes can follow an RPU, and which samples have them depends on the decode order.
+    let trim = |r: &Vec<u8>| r[..=r.iter().rposition(|&b| b != 0).unwrap()].to_vec();
+    let want: Vec<_> = source_rpus(&fixture("dv84.mp4")).iter().map(trim).collect();
+    assert_eq!(rpus.iter().map(trim).collect::<Vec<_>>(), want);
     assert_eq!(t35s(&frames), expected(&rpus, &[true; 48], None).0);
     assert_eq!(copy_dvvc(&file), dvvc_l1());
 }
