@@ -10,7 +10,7 @@ publish = false
 [dependencies]
 # The pipeline crates, pinned by rev. hevc and av1 pin an older isobmff rev, so the tree holds
 # two isobmff copies until they move to this one; no isobmff type crosses between them here.
-isobmff = { git = "https://github.com/dobbo-ca/isobmff-rs", rev = "5e7ba39eb940742dd7438f2464e85f979fe1fa78" }
+isobmff = { git = "https://github.com/dobbo-ca/isobmff-rs", rev = "2cf031163211ab7c254b9a5c5db89a2a4ba73bf5" }
 hevc = { git = "https://github.com/dobbo-ca/hevc-rs", rev = "c148cdc2f5e2b50044946fe36dcd9cbb177e1d16" }
 # `unstable-video`: the video encoder (key and inter frames), whose API may change in any av1
 # release; the rev pin holds it.
