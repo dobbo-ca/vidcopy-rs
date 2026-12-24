@@ -18,7 +18,7 @@ COPY . .
 # that another branch wrote earlier (a cached artifact newer than the copied files would count as
 # fresh and cargo would build stale code).
 FROM src AS ci
-RUN cargo fmt --check
+RUN cargo fmt --check && cargo fmt --check --manifest-path tests/fuzz/Cargo.toml
 RUN --mount=type=cache,id=vidcopy-target,sharing=locked,target=/src/target \
     find src tests -type f -exec touch {} + && cargo clippy --locked --all-targets --all-features -- -D warnings
 RUN --mount=type=cache,id=vidcopy-target,sharing=locked,target=/src/target \
@@ -192,3 +192,21 @@ COPY --from=dovi-oracle /report/dovi.txt /dovi.txt
 COPY --from=dv-gate /report/gate.txt /gate.txt
 COPY --from=pipeline /out /macos/
 COPY --from=fixtures /fixtures/m4a_full.mp4 /fixtures/aac_v1.mov /fixtures/aac_late.mov /macos/
+
+# Fuzzing (fuzz.yml): nightly and cargo-fuzz, with the targets built into the image. The workflow
+# runs it with `docker create` + `docker start`, so a BuildKit cache hit cannot skip the fuzzing.
+FROM toolchain AS fuzz-tools
+ENV CARGO_NET_OFFLINE=false
+RUN rustup toolchain install nightly --profile minimal \
+    && cargo install cargo-fuzz --locked --version 0.13.1
+
+# Seeds: the fixtures below 200 KiB (the larger ones take too long to encode under ASan).
+FROM fuzz-tools AS fuzz
+COPY . .
+RUN cargo fetch --locked --manifest-path tests/fuzz/Cargo.toml
+ENV CARGO_NET_OFFLINE=true
+COPY --from=fixtures /fixtures /fixtures
+RUN mkdir -p tests/fuzz/seeds/encode tests/fuzz/seeds/rules \
+    && find /fixtures -type f \( -name '*.mov' -o -name '*.mp4' \) -size -200k -exec cp {} tests/fuzz/seeds/encode/ \; \
+    && ls -l tests/fuzz/seeds/encode
+RUN cargo +nightly fuzz build --fuzz-dir tests/fuzz
