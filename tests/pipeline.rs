@@ -4,20 +4,21 @@
 //! and the metadata OBUs. vidgate is the real gate; these checks stay small. Needs
 //! `VIDCOPY_FIXTURES` (the directory `make.sh` wrote) and fails without it.
 //!
-//! A counting global allocator measures the peak heap of a copy, so the tests run one at a time
-//! (`serial`): another test's allocations would count too.
+//! A counting global allocator measures the peak heap, so a test that reads it runs alone
+//! (`alone`): another test's allocations would count too. The other tests run in parallel
+//! (`serial`).
 
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::io::{self, Cursor, Read, Seek, SeekFrom};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Mutex, MutexGuard};
+use std::sync::{OnceLock, RwLock, RwLockReadGuard, RwLockWriteGuard};
 
 use dovi::rpu::Rpu;
 use dovi::rpu::ext::ExtMetadataBlock;
 use vidcopy::{
-    Error, Keep, KeepStage, Limits, Params, Pre, Unsupported, encode_av1, encode_av1_capped,
-    encode_av1_depth, encode_av1_unchecked, encode_av1_with, rate,
+    Error, Keep, KeepStage, Limits, Params, Pre, Unsupported, encode_av1, encode_av1_depth,
+    encode_av1_unchecked, encode_av1_with, rate,
 };
 
 /// The heap in use and its peak, in bytes.
@@ -70,11 +71,17 @@ unsafe impl GlobalAlloc for Counting {
 #[global_allocator]
 static ALLOC: Counting = Counting;
 
-static SERIAL: Mutex<()> = Mutex::new(());
+static SERIAL: RwLock<()> = RwLock::new(());
 
-/// One test at a time (a failed test does not stop the others).
-fn serial() -> MutexGuard<'static, ()> {
-    SERIAL.lock().unwrap_or_else(|e| e.into_inner())
+/// Held by every test that does not read the heap counters (a failed test does not stop the
+/// others).
+fn serial() -> RwLockReadGuard<'static, ()> {
+    SERIAL.read().unwrap_or_else(|e| e.into_inner())
+}
+
+/// No other test runs: for a test that reads the heap counters.
+fn alone() -> RwLockWriteGuard<'static, ()> {
+    SERIAL.write().unwrap_or_else(|e| e.into_inner())
 }
 
 fn fixture(name: &str) -> Vec<u8> {
@@ -92,10 +99,9 @@ fn cap360() -> Params {
     }
 }
 
-/// The stored copy of `src`: head, then body, without the keep check (`encode_av1_unchecked`):
-/// these tests check the structure of a copy, and a small source's copy may save less than 20%
-/// (`keep_original_under_20_percent`). The reported size is the stored length.
-fn copy(src: &[u8], params: &Params) -> Result<Vec<u8>, Error> {
+/// `encode_av1_unchecked` of `src`: what it returns and the body it wrote. The reported size is
+/// the stored length.
+fn unchecked(src: &[u8], params: &Params) -> Result<(vidcopy::Copied, Vec<u8>), Error> {
     let mut body = Vec::new();
     let c = encode_av1_unchecked(
         Cursor::new(src),
@@ -106,6 +112,14 @@ fn copy(src: &[u8], params: &Params) -> Result<Vec<u8>, Error> {
     )?;
     let len = (c.head.len() + body.len()) as u64;
     assert_eq!(c.bytes, len, "reported bytes");
+    Ok((c, body))
+}
+
+/// The stored copy of `src`: head, then body, without the keep check ([`unchecked`]): these tests
+/// check the structure of a copy, and a small source's copy may save less than 20%
+/// (`keep_original_under_20_percent`).
+fn copy(src: &[u8], params: &Params) -> Result<Vec<u8>, Error> {
+    let (c, body) = unchecked(src, params)?;
     Ok([c.head, body].concat())
 }
 
@@ -685,14 +699,24 @@ fn retimed(file: &[u8], num: u32, den: u32) -> Vec<u8> {
     out
 }
 
+/// `m4_8s.mov` read at 50 fps, and its copy at cap 360 ([`unchecked`]), made once.
+fn retimed_copy() -> &'static (Vec<u8>, vidcopy::Copied, Vec<u8>) {
+    static COPY: OnceLock<(Vec<u8>, vidcopy::Copied, Vec<u8>)> = OnceLock::new();
+    COPY.get_or_init(|| {
+        let src = retimed(&fixture("m4_8s.mov"), 5, 6);
+        let (c, body) = unchecked(&src, &cap360()).unwrap();
+        (src, c, body)
+    })
+}
+
 /// Every fragment starts with a key frame, also where the key interval (60 frames) does not
 /// reach: `m4_8s.mov` read at 50 fps keeps 25 fps, so each 2 s fragment holds 50 frames. The
 /// key frames are the first frames of the 5 fragments and no others.
 #[test]
 fn key_frame_at_every_fragment_start() {
     let _g = serial();
-    let src = retimed(&fixture("m4_8s.mov"), 5, 6);
-    let file = copy(&src, &cap360()).unwrap();
+    let (_, c, body) = retimed_copy();
+    let file = [&c.head[..], body].concat();
     assert_eq!(fragments(&file), 5);
     let frames = sync_and_private(&file, &[]);
     assert_eq!(frames.len(), 240);
@@ -710,31 +734,27 @@ fn pre_check_inputs() {
     let _g = serial();
     let cancel = AtomicBool::new(false);
     let lim = isobmff::Limits::default();
-    let m4 = retimed(&fixture("m4_8s.mov"), 5, 6);
-    for (name, src, depth) in [("pq.mov", fixture("pq.mov"), 10), ("m4_8s.mov x5/6", m4, 8)] {
-        let mut body = Vec::new();
-        let c = encode_av1_unchecked(
-            Cursor::new(&src),
-            &mut body,
-            &cap360(),
-            &Limits::default(),
-            &cancel,
-        )
-        .unwrap();
-        let movie = isobmff::parse_movie(&src, &lim, &cancel).unwrap();
+    let pq = fixture("pq.mov");
+    let (pq_c, pq_body) = unchecked(&pq, &cap360()).unwrap();
+    let (m4, m4_c, m4_body) = retimed_copy();
+    for (name, src, c, body, depth) in [
+        ("pq.mov", &pq, &pq_c, &pq_body, 10),
+        ("m4_8s.mov x5/6", m4, m4_c, m4_body, 8),
+    ] {
+        let movie = isobmff::parse_movie(src, &lim, &cancel).unwrap();
         let video_bytes: u64 = movie
             .video_track()
             .unwrap()
-            .samples(Cursor::new(&src), &lim, &cancel)
+            .samples(Cursor::new(src), &lim, &cancel)
             .map(|s| s.unwrap().range.length)
             .sum();
-        let file = [c.head, body].concat();
+        let file = [&c.head[..], body].concat();
         let movie = isobmff::parse_movie(&file, &lim, &cancel).unwrap();
         let t = movie.video_track().unwrap();
         let (w, h) = t.entries[0].size.unwrap();
         let frames = t.samples(Cursor::new(&file), &lim, &cancel).count() as u64;
         // The rate plan's kept frames, counted apart from the pipeline.
-        assert_eq!(frames, kept(&src, &cap360()).len() as u64, "{name}");
+        assert_eq!(frames, kept(src, &cap360()).len() as u64, "{name}");
         let want = Pre {
             video_bytes,
             copy_pixels: u64::from(w) * u64::from(h) * frames,
@@ -1886,7 +1906,15 @@ fn rate_cap_stops_early() {
     };
     let mut body = Vec::new();
     let (limits, cancel) = (Limits::default(), AtomicBool::new(false));
-    let r = encode_av1_capped(&mut reader, &mut body, &cap360(), &limits, &cancel, 1000);
+    let r = encode_av1_with(
+        &mut reader,
+        &mut body,
+        &cap360(),
+        &limits,
+        &cancel,
+        Some(1000),
+        av1::Speed::Fast,
+    );
     assert_eq!(r, Err(Error::Unsupported(Unsupported::RateCap)));
     assert!(body.is_empty(), "{} body bytes", body.len());
     let (read, len) = (reader.n, src.len());
@@ -1895,14 +1923,18 @@ fn rate_cap_stops_early() {
 
 /// `encode_av1_with` at `Speed::Fast` with no rate cap gives the copy of `encode_av1_unchecked`
 /// (the level's cap does not fire on `m4_8s.mov`), and with a cap of 1,000 bytes a second it is
-/// `RateCap`, as `encode_av1_capped`.
+/// `RateCap`.
 #[test]
 fn encode_with_knobs() {
+    // The `encode_av1_unchecked` copy is `peak_8s`'s, filled under `alone`. That guard drops
+    // before `serial`: a read guard cannot be upgraded.
+    let want = {
+        let _g = alone();
+        &peak_8s().1
+    };
     let _g = serial();
     let src = fixture("m4_8s.mov");
     let (params, limits, cancel) = (cap360(), Limits::default(), AtomicBool::new(false));
-    let mut want = Vec::new();
-    let c = encode_av1_unchecked(Cursor::new(&src), &mut want, &params, &limits, &cancel).unwrap();
     let fast = av1::Speed::Fast;
     let mut body = Vec::new();
     let w = encode_av1_with(
@@ -1914,7 +1946,7 @@ fn encode_with_knobs() {
         None,
         fast,
     );
-    assert_eq!(w.map(|w| (w.head, body)), Ok((c.head, want)));
+    assert_eq!(w.map(|w| [w.head, body].concat()).as_ref(), Ok(want));
     let r = encode_av1_with(
         Cursor::new(&src),
         Vec::new(),
@@ -1945,15 +1977,22 @@ fn peak(name: &str) -> (usize, Vec<u8>) {
     (peak, [c.head, body].concat())
 }
 
+/// `peak("m4_8s.mov")`, made once. Call it only under [`alone`]: the peak counts every thread's
+/// allocations.
+fn peak_8s() -> &'static (usize, Vec<u8>) {
+    static PEAK_8S: OnceLock<(usize, Vec<u8>)> = OnceLock::new();
+    PEAK_8S.get_or_init(|| peak("m4_8s.mov"))
+}
+
 #[test]
 fn peak_heap_does_not_grow_with_length() {
-    let _g = serial();
+    let _g = alone();
     let (p2, _) = peak("m4.mov");
-    let (p8, file) = peak("m4_8s.mov");
+    let (p8, file) = peak_8s();
     eprintln!("peak heap: 2 s {p2} B, 8 s {p8} B");
     assert!(p8.abs_diff(p2) * 10 <= p2, "2 s {p2} B, 8 s {p8} B");
     // 240 kept frames at 30 fps from the first: cuts at 2, 4 and 6 s.
-    assert_eq!(fragments(&file), 4);
+    assert_eq!(fragments(file), 4);
 }
 
 /// The largest copy at the default short side of 1080 is 2184x1080 (AV1 4.1, the highest level a
@@ -1969,7 +2008,7 @@ fn peak_heap_does_not_grow_with_length() {
 /// it, and its ring is 16 bytes a frame.
 #[test]
 fn encode_share_at_2184x1080() {
-    let _g = serial();
+    let _g = alone();
     let (w, h) = (2184usize, 1080usize);
     let (cw, ch) = (w / 2, h / 2);
     let mut x = 0x9e37_79b9_7f4a_7c15_u64;
@@ -2088,19 +2127,13 @@ fn keep_original_under_20_percent() {
     let _g = serial();
     for name in ["aac_v1.mov", "aac_late.mov"] {
         let src = fixture(name);
-        let c = encode_av1_unchecked(
-            Cursor::new(&src),
-            Vec::new(),
-            &cap360(),
-            &Limits::default(),
-            &AtomicBool::new(false),
-        )
-        .unwrap();
+        let (c, body) = unchecked(&src, &cap360()).unwrap();
         let want = Keep {
             stage: KeepStage::Measured,
             source_bytes: src.len() as u64,
-            // The stored length, measured apart from the pipeline's count (`copy` checks both).
-            copy_bytes: copy(&src, &cap360()).unwrap().len() as u64,
+            // The stored length, measured apart from the pipeline's count (`unchecked` checks
+            // both).
+            copy_bytes: (c.head.len() + body.len()) as u64,
             pre: Some(c.pre),
         };
         let keep = 5 * want.copy_bytes > 4 * want.source_bytes;

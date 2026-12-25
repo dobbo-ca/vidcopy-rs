@@ -193,25 +193,6 @@ pub fn encode_av1_depth<R: Read + Seek, W: Write>(
     encode(src, av1_body, params, limits, cancel, None, max_depth).map(|(copy, _)| copy)
 }
 
-/// [`encode_av1_unchecked`] with av1's rate cap at `max_bytes` a second instead of the level's
-/// bitrate, for the rate cap test.
-///
-/// # Errors
-///
-/// As [`encode_av1_unchecked`].
-#[cfg(feature = "fixtures")]
-pub fn encode_av1_capped<R: Read + Seek, W: Write>(
-    src: R,
-    av1_body: W,
-    params: &Params,
-    limits: &Limits,
-    cancel: &AtomicBool,
-    max_bytes: u64,
-) -> Result<Copied, Error> {
-    let knobs = Some((Some(max_bytes), av1::Speed::Fast));
-    encode(src, av1_body, params, limits, cancel, knobs, DEPTH).map(|(copy, _)| copy)
-}
-
 /// [`encode_av1_unchecked`] at `speed`, with av1's rate cap at `max_bytes` a second, or with no
 /// rate cap when `max_bytes` is `None` (then vidcopy's own byte check of the level, `cap.rs`, is
 /// skipped too), for the data runs that measure the copy against the cap. The writer still refuses
