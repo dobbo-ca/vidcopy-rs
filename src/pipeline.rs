@@ -317,9 +317,9 @@ fn encode<R: Read + Seek, W: Write>(
         whole(b"amve")?,
     );
     let info = if avc {
-        // The record's first SPS. Another profile, chroma format or depth, and interlace, are
-        // the decoder's refusals; the record's profile bytes are not compared.
-        h264_info(h264::probe_avcc(&record, &h264_limits)?)
+        // The record's first SPS. `h264_info` refuses interlace; another profile, chroma format
+        // or depth is the decoder's refusal. The record's profile bytes are not compared.
+        h264_info(h264::probe_avcc(&record, &h264_limits)?)?
     } else {
         let info = hevc::probe_hvcc(&record, &hevc_limits)?;
         check_format(&info)?;
@@ -678,14 +678,14 @@ fn encode<R: Read + Seek, W: Write>(
         }
         // The tag carries the decode number: equal presentation times still have one order.
         dec.push(&sample, s.number, cancel)?;
-        while let Some((tag, pic)) = dec.pull() {
+        while let Some((tag, pic)) = dec.pull()? {
             for k in frames.picture(tag, &pic)? {
                 out.push(k)?;
             }
         }
     }
     dec.flush()?;
-    while let Some((tag, pic)) = dec.pull() {
+    while let Some((tag, pic)) = dec.pull()? {
         for k in frames.picture(tag, &pic)? {
             out.push(k)?;
         }
@@ -1373,11 +1373,14 @@ impl VideoDecoder {
         Ok(())
     }
 
-    fn pull(&mut self) -> Option<(u64, hevc::Picture)> {
-        match self {
+    fn pull(&mut self) -> Result<Option<(u64, hevc::Picture)>, Error> {
+        Ok(match self {
             Self::Hevc(d) => d.pull(),
-            Self::H264(d) => d.pull().map(|(tag, p)| (tag, h264_picture(p))),
-        }
+            Self::H264(d) => match d.pull() {
+                Some((tag, p)) => Some((tag, h264_picture(p)?)),
+                None => None,
+            },
+        })
     }
 
     fn flush(&mut self) -> Result<(), Error> {
@@ -1391,8 +1394,13 @@ impl VideoDecoder {
 
 /// H.264 stream facts in hevc's form. Its pictures are already cropped, so the coded size is the
 /// cropped one. The profile, tier and level fields are H.265's and are not read for H.264.
-fn h264_info(i: h264::Info) -> hevc::Info {
-    hevc::Info {
+fn h264_info(i: h264::Info) -> Result<hevc::Info, Error> {
+    // A stream that may code fields can hold two interlaced fields in a frame picture, which the
+    // decoder decodes with no other sign: scaling such a frame would mix the fields.
+    if !i.frame_mbs_only {
+        return Err(CODEC);
+    }
+    Ok(hevc::Info {
         width: i.width,
         height: i.height,
         coded_width: i.width,
@@ -1420,13 +1428,13 @@ fn h264_info(i: h264::Info) -> hevc::Info {
             chroma_sample_loc_type_bottom: v.chroma_sample_loc_type_top,
             default_display_window: None,
         }),
-    }
+    })
 }
 
 /// An H.264 picture in hevc's form, its buffers moved.
-fn h264_picture(p: h264::Picture) -> hevc::Picture {
-    hevc::Picture {
-        info: h264_info(p.info),
+fn h264_picture(p: h264::Picture) -> Result<hevc::Picture, Error> {
+    Ok(hevc::Picture {
+        info: h264_info(p.info)?,
         planes: p
             .planes
             .into_iter()
@@ -1447,7 +1455,7 @@ fn h264_picture(p: h264::Picture) -> hevc::Picture {
                 payload: m.payload,
             })
             .collect(),
-    }
+    })
 }
 
 /// One presentation-order walk with the keep rule: each frame's decode number, `pts` and whether
@@ -2064,6 +2072,24 @@ mod tests {
         assert!(colr_matches(nclx(1, 1, 1, true), &v));
         assert!(!colr_matches(nclx(1, 1, 1, false), &v));
         assert!(colr_matches(nclc(1, 1, 1), &v));
+    }
+
+    #[test]
+    fn h264_field_streams_refused() {
+        let info = |frame_mbs_only| h264::Info {
+            width: 16,
+            height: 16,
+            coded_width: 16,
+            coded_height: 16,
+            profile_idc: 77,
+            level_idc: 30,
+            chroma_format_idc: 1,
+            bit_depth: 8,
+            frame_mbs_only,
+            vui: None,
+        };
+        assert!(h264_info(info(true)).is_ok());
+        assert_eq!(h264_info(info(false)).err(), Some(CODEC));
     }
 
     #[test]
