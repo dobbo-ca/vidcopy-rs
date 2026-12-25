@@ -389,7 +389,7 @@ ff -f lavfi -i testsrc2=size=320x180:rate=30 -frames:v 3 -pix_fmt yuv420p \
 	-c:v libx264 -preset fast $ffbt709 -x264-params "$x264:slices=2" $mux264 h264_slices.mov
 # The same stream, its tkhd matrix turned by 90 degrees.
 ff -i h264_slices.mov -map 0:v -c:v copy -metadata:s:v:0 rotate=90 $mux264 h264_rot.mov
-h264_probe h264_rot.mov stream_side_data=rotation rotation=-90
+h264_probe h264_rot.mov stream_side_data=rotation rotation=90
 # Negatives: High 10, and interlaced (MBAFF).
 ff -f lavfi -i testsrc2=size=320x180:rate=30 -frames:v 3 -pix_fmt yuv420p10le \
 	-c:v libx264 -preset fast $ffbt709 -x264-params "$x264" $mux264 h264_hi10.mov
