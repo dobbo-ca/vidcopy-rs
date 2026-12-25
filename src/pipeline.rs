@@ -2076,7 +2076,7 @@ mod tests {
 
     #[test]
     fn h264_field_streams_refused() {
-        let mut i = h264::Info {
+        let info = |frame_mbs_only| h264::Info {
             width: 16,
             height: 16,
             coded_width: 16,
@@ -2085,12 +2085,11 @@ mod tests {
             level_idc: 30,
             chroma_format_idc: 1,
             bit_depth: 8,
-            frame_mbs_only: true,
+            frame_mbs_only,
             vui: None,
         };
-        assert!(h264_info(i).is_ok());
-        i.frame_mbs_only = false;
-        assert_eq!(h264_info(i).err(), Some(CODEC));
+        assert!(h264_info(info(true)).is_ok());
+        assert_eq!(h264_info(info(false)).err(), Some(CODEC));
     }
 
     #[test]
