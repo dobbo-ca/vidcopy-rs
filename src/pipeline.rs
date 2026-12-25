@@ -761,7 +761,7 @@ fn check_budget(max_alloc: usize) -> Result<(), Error> {
 fn threads(max_threads: usize) -> (usize, usize) {
     let t = max_threads.max(1);
     let d = t.checked_div(4).unwrap_or(0).max(1);
-    (d, t.saturating_sub(d).clamp(1, 8))
+    (d, t.saturating_sub(d).clamp(1, 16))
 }
 
 /// The probe of the movie (fail closed): the one HEVC or H.264 video track. The audio (`soun`),
