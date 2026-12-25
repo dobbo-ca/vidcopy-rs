@@ -185,7 +185,8 @@ frame and is the one in the `av1C`.
 
 At depth 1 the later of each two inter frames is coded first as a hidden frame, then the earlier
 frame shown, then a `show_existing_frame` unit for the hidden one: the first frame of a pair
-waits in the encoder for the second. Each call to `encode` returns zero or more units. vidcopy
+waits in the encoder for the second. A pair whose second frame is noisy is not grouped: both
+are coded in order as shown frames. Each call to `encode` returns zero or more units. vidcopy
 keeps the given frames in a queue (`pending`, at most two); each unit shows the oldest, which
 supplies the sample's duration, cut flag and decode gap. A frame held when a key frame comes (a
 fragment start, a changed persisting SEI message, the key interval) is coded alone, and its unit
