@@ -6,8 +6,12 @@ on:
   workflow_dispatch:
     inputs:
       max_total_time:
-        description: Seconds per target
-        default: '600'
+        description: Seconds per target and shard (empty = 600, or the /ci times with ci)
+        default: ''
+      ci:
+        description: Fuzz as /ci does (short run, encode in shards, nothing saved)
+        type: boolean
+        default: false
 permissions:
   contents: read
 # A new run waits for the one before it; it does not cancel it.
@@ -19,6 +23,7 @@ jobs:
     uses: ./.github/workflows/fuzz-run.yml
     with:
       max_total_time: ${{ inputs.max_total_time }}
+      ref: ${{ inputs.ci && github.sha || '' }}
 
   # A failed, cancelled or timed-out scheduled run opens one issue, "Scheduled <workflow> run
   # failed" (label scheduled-failure), or adds a comment to it while it is open. A green run or

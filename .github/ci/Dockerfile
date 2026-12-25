@@ -65,17 +65,35 @@ COPY tests/fixtures/ /work/
 RUN sh /work/make.sh /fixtures
 
 # The pipeline tests over the fixtures, in release; every checked copy is kept in /out (`quality`
-# reads the m4a copy).
-FROM src AS pipeline
+# reads the m4a copy). SHARD splits the tests over two CI jobs: `listed` runs the names below,
+# `rest` skips exactly those, so every test is in one of the two. Empty runs all of them.
+FROM src AS copies
 COPY --from=fixtures /fixtures /fixtures
 ENV VIDCOPY_FIXTURES=/fixtures VIDCOPY_OUT=/out
+ARG SHARD=
 RUN --mount=type=cache,id=vidcopy-target,sharing=locked,target=/src/target \
-    find src tests -type f -exec touch {} + \
-    && cargo test --release --locked --features fixtures --test pipeline -- --nocapture
+    set -eu; \
+    listed='apac_ depth1_ dolby_ h264_ hdr_ m4_full quicktime'; \
+    case "$SHARD" in \
+      '') args= ;; \
+      listed) args=$listed ;; \
+      rest) args=$(printf -- ' --skip %s' $listed) ;; \
+      *) echo "unknown SHARD: $SHARD" >&2; exit 1 ;; \
+    esac; \
+    find src tests -type f -exec touch {} +; \
+    cargo test --release --locked --features fixtures --test pipeline -- --nocapture $args
+
+# The copies of one shard, for the CI job that checks the two together.
+FROM scratch AS copies-out
+COPY --from=copies /out /out
+
 # Byte gate: the copies must not change by accident. A change that means to change them updates
-# tests/copies.sha256 from the diff this step prints.
-COPY tests/copies.sha256 tests/
-RUN cd /out && sha256sum *.av1.mp4 | diff -u /src/tests/copies.sha256 -
+# tests/copies.sha256 from the diff this step prints. CI replaces the `copies` stage with the two
+# shards' output (build context `copies`).
+FROM debian:12.0-slim AS pipeline
+COPY --from=copies /out /out
+COPY tests/copies.sha256 /work/
+RUN cd /out && sha256sum *.av1.mp4 | diff -u /work/copies.sha256 -
 
 # ssimulacra2 from libjxl v0.11.2 (BSD-3-Clause, commit 332feb17d173), the score of the quality
 # measurement (CI only, never linked into the crate). Only that tool is built, static, with
@@ -205,8 +223,8 @@ COPY --from=ssimulacra2 /usr/local/bin/ssimulacra2 /
 COPY --from=ffmpeg /opt/ffmpeg /ffmpeg
 COPY --from=vidgate /usr/local/bin/vidcopy_check /
 
-# Fuzzing (fuzz-run.yml): nightly and cargo-fuzz, with the targets built into the image. The workflow
-# runs it with `docker create` + `docker start`, so a BuildKit cache hit cannot skip the fuzzing.
+# Fuzzing (fuzz-run.yml): nightly and cargo-fuzz build the targets here; the workflow exports them
+# (fuzz-bin) and runs them outside the build, so a BuildKit cache hit cannot skip the fuzzing.
 FROM toolchain AS fuzz-tools
 ENV CARGO_NET_OFFLINE=false
 RUN rustup toolchain install nightly --profile minimal \
@@ -222,3 +240,8 @@ RUN mkdir -p tests/fuzz/seeds/encode tests/fuzz/seeds/rules \
     && find /fixtures -type f \( -name '*.mov' -o -name '*.mp4' \) -size -200k -exec cp {} tests/fuzz/seeds/encode/ \; \
     && ls -l tests/fuzz/seeds/encode
 RUN cargo +nightly fuzz build --fuzz-dir tests/fuzz
+
+# The fuzz binaries and seeds, which fuzz-run.yml runs on the runner.
+FROM scratch AS fuzz-bin
+COPY --from=fuzz /src/tests/fuzz/target/x86_64-unknown-linux-gnu/release/encode /src/tests/fuzz/target/x86_64-unknown-linux-gnu/release/rules /bin/
+COPY --from=fuzz /src/tests/fuzz/seeds /seeds
