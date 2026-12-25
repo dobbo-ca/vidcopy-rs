@@ -1620,6 +1620,9 @@ impl Stream {
     }
 }
 
+/// The units of one input to the encoder's thread, and the input's planes back.
+type Coded = (Result<Vec<av1::Unit>, Error>, Vec<u16>);
+
 /// Where the encoder runs.
 enum Encoder {
     /// On the caller's thread: `max_threads` 1, or no room for a second copy picture.
@@ -1628,8 +1631,7 @@ enum Encoder {
     /// most one frame (or the flush) and ends when `inputs` is dropped.
     Beside {
         inputs: SyncSender<Option<Input>>,
-        /// The units of an input, and its planes back.
-        outputs: Receiver<(Result<Vec<av1::Unit>, Error>, Vec<u16>)>,
+        outputs: Receiver<Coded>,
         busy: bool,
         /// The copy picture the thread does not hold.
         spare: Vec<u16>,
