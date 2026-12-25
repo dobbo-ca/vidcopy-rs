@@ -1,6 +1,6 @@
 # AV1 pipeline: types and mappings
 
-The AV1 copy reads the source with isobmff-rs, decodes it with hevc-rs, scales it with
+The AV1 copy reads the source with isobmff-rs, decodes it with hevc-rs or h264-rs, scales it with
 yuvscale-rs, encodes it with av1-rs and writes a fragmented MP4 with isobmff-rs. The call is
 `encode_av1(src, av1_body, &Params, &Limits, &cancel) -> Result<Copied, Error>`. The copy has
 the AV1 video, every AAC (`mp4a`) and Apple Positional Audio (`apac`) audio, timed metadata (`mebx`) and time code (`tmcd`) track
@@ -12,9 +12,10 @@ Vision 8.4 source gives an AV1 Dolby Vision 10.4 copy (Dolby Vision, below). The
 
 ## Dependencies
 
-The five crates are git dependencies pinned by `rev` (`Cargo.toml`); the only crates.io crate in
+The six crates are git dependencies pinned by `rev` (`Cargo.toml`); the only crates.io crate in
 the tree is `rayon`, through yuvscale. hevc-rs and av1-rs pin an older isobmff-rs rev, so the
-tree holds two isobmff copies and a demux fix needs a pin bump in each of them. av1-rs is built with
+tree holds two isobmff copies and a demux fix needs a pin bump in each of them. h264-rs (H.264,
+`avc1`) has no dependencies; vidgate-rs takes the same rev. av1-rs is built with
 its `unstable-video` feature, the video encoder (`VideoEncoder`), whose API may change in any
 av1-rs release; the rev pin holds it. dovi-rs (Dolby Vision RPUs, no dependencies) is pinned at
 the same rev as vidgate-rs's, so the copy and its gate read RPUs with the same code; a bump
@@ -65,13 +66,14 @@ One reader serves every walk; nothing grows with the length of the source.
 
 1. Parameters, budget and threads. A `q` above 100 or an `r` above 2 is `Invalid("params")`,
    then `limits.max_alloc` below the shares' total is `LimitExceeded`, both before anything is
-   read. With `T = limits.max_threads`: `d = max(1, T/4)` threads decode (hevc) and
+   read. With `T = limits.max_threads`: `d = max(1, T/4)` threads decode (hevc; h264 decodes on one) and
    scale (yuvscale), `min(8, max(1, T - d))` encode (av1).
 2. Probe: `read_movie`, then the checks of Probe (below). Each audio, timed metadata and time
    code track is read, in source order, by isobmff `CopiedTrack::read`, which refuses what it
    cannot copy (Errors, below), then the `esds` of each `mp4a` track is read (Probe, below), and
    the raw boxes and the `tref` of every track by `RawHead::read`. Then the sample entry children,
-   the `hvcC` SPS (4:2:0, 8 or 10 bits, Main, Main 10, Main Intra or Main 10 Intra, a VUI with
+   the SPS of the `hvcC` (4:2:0, 8 or 10 bits, Main, Main 10, Main Intra or Main 10 Intra) or of the
+   `avcC` (what h264-rs decodes: 8-bit 4:2:0, progressive, Baseline, Main, Extended or High), a VUI with
    allowed colour codes that the entry's `colr` agrees with, the entry's width and height, a
    short side in `16..=2160`).
 3. Walk A, presentation order: `timing::end` and the rate classifier.
@@ -97,9 +99,9 @@ One reader serves every walk; nothing grows with the length of the source.
    Then the scaler and one av1 `VideoEncoder` for the whole copy (Encoder, below); its `av1C` is
    the encoder's four bytes and sequence header, and its level must be the signalled one chosen
    in step 4 (else `Malformed("av1 level")`).
-6. Walk C, decode order: each sample goes to the hevc decoder, tagged with its decode number;
+6. Walk C, decode order: each sample goes to the hevc or h264 decoder, tagged with its decode number;
    each output picture is checked against a third walk of the presentation times (order, size,
-   depth, colour codes equal to the `hvcC` VUI). Order: the k-th output picture must carry the
+   depth, colour codes equal to the VUI of the codec record's SPS). Order: the k-th output picture must carry the
    decode number of the k-th sample in presentation order (equal times in decode order), or
    `Timing("timing: output order")`, equal times included. Its SEI updates the `sei` state,
    its Dolby Vision RPU (read with its sample) goes through the rewriter (Dolby Vision, below),
@@ -196,7 +198,7 @@ shows it.
 | Share | `max_alloc` | Notes |
 |---|---|---|
 | demux | 64 MiB | each isobmff read call, its own 64 MiB; single boxes and audio samples read whole at most 1 MiB. What the copy holds throughout is not counted here: the raw boxes and audio entries and `hdlr`s are capped by the 16 MiB `MetadataSize` rule, the audio `sgpd` and `sbgp` copies only by their call's 64 MiB |
-| decode | 352 MiB | hevc, its DPB the only picture queue |
+| decode | 352 MiB | hevc or h264, its DPB the only picture queue |
 | scale | 32 MiB | yuvscale |
 | frames | 128 MiB | vidcopy's buffers: one source picture, the copy picture (8 and 16 bit), the largest sample; for a Dolby Vision source also the held RPUs (at most 32, each within one dovi-rs call's 1 MiB) and two dovi-rs calls, about 34 MiB more (Dolby Vision, below) |
 | encode | 160 MiB | av1: the video encoder's stream (4 reference frames; at depth 1 also a fifth reference frame and the held source frame, the quarter-size planes of the latest, the timing and rate cap rings), held for the whole copy, plus one frame's working set |
@@ -209,6 +211,10 @@ keeps as references and the output copies that wait for their turn, at most
 4096x2176 and 10 bits, with the motion and block data, that is 323.0 MiB, plus the coded data of
 one picture and at most 1 MiB of SEI messages for each picture not yet output. A source of
 Level 6 or above that needs more is `LimitExceeded`.
+
+h264-rs documents a peak of 216 MB for the largest stream of Level 5.2; a stream that does not
+start with an IDR picture uses a 16-frame buffer until the first one and may not fit. Its
+`max_pictures` is `usize::MAX`: it counts over the decoder's life, where hevc counts per push.
 
 ## Probe
 
@@ -233,17 +239,23 @@ Level 6 or above that needs more is `LimitExceeded`.
 | a video `tapt` with more than one, a child other than `clef`, `prof`, `enof`, a repeated or malformed child, or a size that does not scale | `ApertureBox` (or `Malformed("tapt")`) |
 | `dvh1`, `dvhe` entry; an `hev1` entry with a `dvcC`/`dvvC`; a NAL of type 62 or 63 in a sample of a source without a `dvcC`/`dvvC` (walk C) | `DolbyVision` |
 | a Dolby Vision source outside 8.4, two `dvcC`/`dvvC` children included (Dolby Vision, below) | `DolbyVisionProfile` |
-| an entry other than `hvc1`, `hev1` | `Codec` |
-| an entry child outside `hvcC colr pasp clap mdcv clli amve btrt fiel dvcC dvvC`, a repeated one, an ICC `colr`, an interlaced `fiel` | `SampleEntryBox` |
-| a video entry width or height other than the SPS size after the conformance window | `SampleEntryBox` |
+| an entry other than `hvc1`, `hev1`, `avc1`, or one without its codec record (`hvcC`, `avcC`) | `Codec` |
+| an entry child outside `colr pasp clap mdcv clli amve btrt fiel dvcC dvvC` and the entry's codec record (`hvcC` in `hvc1` and `hev1`, `avcC` in `avc1`), a repeated one, an ICC `colr`, an interlaced `fiel` | `SampleEntryBox` |
+| a video entry width or height other than the SPS size after the conformance window (H.264: after frame cropping) | `SampleEntryBox` |
 | bytes in the video entry after its last child other than none or exactly 4 zero bytes (the optional terminator of Apple's QuickTime File Format, Video sample description; isobmff-rs skips any tail under 8 bytes); an entry with no children is `Codec` (no `hvcC`) before its tail counts | `SampleEntryBox` |
 | colour codes outside primaries {1, 2, 5, 6, 9}, transfer {1, 2, 6, 13, 14, 15, 16, 18}, matrix {1, 2, 5, 6, 9} (each field on its own; the copy keeps the codes, 2 included); no VUI | `Colour` |
 | an MDCV (137) or CLL (144) SEI message, in the `hvcC` or a sample, whose payload differs from the entry's `mdcv` or `clli` payload when the entry has that box (both have the same layout; the SEI length rule comes first) | `Colour` |
 | an `nclx` or `nclc` `colr` whose primaries, transfer or matrix differ from the VUI's, or an `nclx` full-range flag other than `video_full_range_flag` | `Colour` |
-| `hvcC` bytes 1..13 (ISO/IEC 14496-15 8.3.3.1: `general_profile_space`, `general_tier_flag` and `general_profile_idc` in byte 1, the compatibility flags in bytes 2..6, the 48 constraint flags in bytes 6..12, `general_level_idc` in byte 12) other than the SPS's | `SampleEntryBox` |
-| none of Main, Main 10 (H.265 A.3.2, A.3.3), Main Intra or Main 10 Intra (A.3.5, Table A.2) from the SPS: `general_profile_idc` 1 or flag[1], 2 or flag[2], or 4 or flag[4] with the constraint flags `max_12bit` to `one_picture_only` equal to the Main Intra or Main 10 Intra row (`lower_bit_rate` either); not 4:2:0; luma and chroma depths that differ or are not 8 or 10 | `ChromaOrDepth` |
+| HEVC: `hvcC` bytes 1..13 (ISO/IEC 14496-15 8.3.3.1: `general_profile_space`, `general_tier_flag` and `general_profile_idc` in byte 1, the compatibility flags in bytes 2..6, the 48 constraint flags in bytes 6..12, `general_level_idc` in byte 12) other than the SPS's | `SampleEntryBox` |
+| HEVC: none of Main, Main 10 (H.265 A.3.2, A.3.3), Main Intra or Main 10 Intra (A.3.5, Table A.2) from the SPS: `general_profile_idc` 1 or flag[1], 2 or flag[2], or 4 or flag[4] with the constraint flags `max_12bit` to `one_picture_only` equal to the Main Intra or Main 10 Intra row (`lower_bit_rate` either); not 4:2:0; luma and chroma depths that differ or are not 8 or 10 | `ChromaOrDepth` |
+| H.264: a `profile_idc` other than 66, 77, 88 and 100 (High 10, 4:2:2 and 4:4:4 are profiles of their own), High with a chroma format or depth other than 8-bit 4:2:0 | `ChromaOrDepth` |
+| H.264: interlace (`frame_mbs_only_flag` 0), FMO, SP and SI slices, data partitioning, an SVC, MVC or auxiliary picture NAL unit (walk C for the last three) | `Codec` |
+| H.264: a picture timing SEI message with a clock timestamp, or a malformed SEI NAL unit (walk C) | `Sei` |
+| H.264: a picture that its slices do not cover (walk C) | `Malformed` |
 
-An absent chroma location counts as 0.
+An absent chroma location counts as 0. The profile bytes of an `avcC` are not compared with its
+SPS, and an H.264 sample is not scanned for Dolby Vision RPUs (a `dvcC`/`dvvC` on an `avc1` entry
+is `DolbyVision`).
 
 Three boxes are accepted in the source and removed because they would be invalid in the copy:
 `iods` (the MPEG-4 Systems profile descriptor: its values describe the source codecs), `pnot`
@@ -276,6 +288,12 @@ no crate's error maps to it). Each crate's error maps as follows.
 | | `WidthLimit`, `HeightLimit`, `PixelLimit`, `PictureLimit`, `AllocLimit`, `OutOfMemory` | `LimitExceeded` |
 | | `InvalidData(d)`; `InterSlice`; `NoPicture`; a future variant | `Malformed(d)`; `Malformed("inter slice")`; `Malformed("no picture")`; `Malformed("hevc")` |
 | | `Cancelled` | `Cancelled` |
+| h264 | `Unsupported` `"profile_idc"`, `"chroma_format_idc"`, `"bit depth"` | `Unsupported(ChromaOrDepth)` |
+| | `Unsupported("pic_timing clock timestamp")`; `MalformedSei` | `Unsupported(Sei)` |
+| | any other `Unsupported` | `Unsupported(Codec)` |
+| | `WidthLimit`, `HeightLimit`, `PixelLimit`, `PictureLimit`, `AllocLimit`, `OutOfMemory` | `LimitExceeded` |
+| | `InvalidData(d)`; `NoPicture`; a future variant | `Malformed(d)`; `Malformed("no picture")`; `Malformed("h264")` |
+| | `Cancelled` | `Cancelled` |
 | av1 | `LevelLimit` | `Unsupported(LevelLimit)` |
 | | `RateCap` (a frame over the rate cap at `quality`, minus 15 and minus 30) | `Unsupported(RateCap)` |
 | | `AllocLimit`, `OutOfMemory`, `WidthLimit`, `HeightLimit`, `PixelLimit` | `LimitExceeded` |
@@ -302,7 +320,12 @@ The other `Unsupported` codes (`Sei`, `Colour`, `Size`, `PositionalBox`, `Metada
 and returns the metadata OBUs of that picture's AV1 frame; the caller discards them for a dropped
 picture.
 
-| HEVC `payloadType` | AV1 |
+H.264 messages (h264-rs attaches each to the picture after it) take the same table: the carried
+types mean the same there, and type 1 is picture timing, which h264-rs refuses when it holds a time
+code (Probe, above), so dropping it loses none. An SEI NAL unit h264-rs cannot parse is also
+`Unsupported(Sei)`.
+
+| `payloadType` (HEVC names) | AV1 |
 |---|---|
 | 0, 1, 3, 6, 129, 130, 132 (buffering, timing, filler, recovery point, parameter sets, decoding unit, picture hash) | dropped |
 | 137 mastering display colour volume | `metadata_type` 2 (MDCV), converted (below) |

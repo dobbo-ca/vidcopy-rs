@@ -593,7 +593,12 @@ fn edited(k: usize, edit: impl Fn(&mut Vec<u8>)) -> Option<Error> {
 /// `unspec.mov` (3 pictures, each with the MD5 hash x265 writes) after `edit` of sample `k`.
 /// The samples go into a new `mdat` at the end of the file.
 fn edited_src(k: usize, edit: impl Fn(&mut Vec<u8>)) -> Vec<u8> {
-    let mut f = fixture("unspec.mov");
+    edited_file("unspec.mov", k, edit)
+}
+
+/// [`edited_src`] of `name`, a MOV of 3 video samples in one chunk and `moov` last.
+fn edited_file(name: &str, k: usize, edit: impl Fn(&mut Vec<u8>)) -> Vec<u8> {
+    let mut f = fixture(name);
     let cancel = AtomicBool::new(false);
     let lim = isobmff::Limits::default();
     let movie = isobmff::parse_movie(&f, &lim, &cancel).unwrap();
@@ -905,36 +910,139 @@ fn entry_child(file: &[u8], kind: &[u8; 4]) -> (usize, usize) {
     (e.offset as usize, entry.offset as usize)
 }
 
-/// The bytes after the last child of the video sample entry of `unspec.mov` (its `hvcC`, the
-/// entry and its parents grown to hold them; `moov` is after the media data, so no chunk moves):
-/// the QuickTime terminator (exactly 4 zero bytes) copies; 4 non-zero bytes, and 1, 3, 5 or 7
-/// bytes, are `SampleEntryBox`.
+/// `src` with `tail` after the last child of its video sample entry, the entry and its parents
+/// grown to hold it (`moov` is after the media data, so no chunk moves). `config` is a child the
+/// entry has.
+fn grown(src: &[u8], config: &[u8; 4], tail: &[u8]) -> Vec<u8> {
+    let (_, entry) = entry_child(src, config);
+    let be = |f: &[u8], at: usize| u32::from_be_bytes(f[at..at + 4].try_into().unwrap());
+    let mut f = src.to_vec();
+    let end = entry + be(&f, entry) as usize;
+    let mut at = entry + 8;
+    let codec: [u8; 4] = f[entry + 4..entry + 8].try_into().unwrap();
+    for kind in [&codec, b"stsd", b"stbl", b"minf", b"mdia", b"trak", b"moov"] {
+        at = f[..at].windows(4).rposition(|w| w == kind).unwrap();
+        let size = be(&f, at - 4) + tail.len() as u32;
+        f[at - 4..at].copy_from_slice(&size.to_be_bytes());
+    }
+    f.splice(end..end, tail.iter().copied());
+    f
+}
+
+/// The bytes after the last child of the video sample entry of `unspec.mov` (its `hvcC`): the
+/// QuickTime terminator (exactly 4 zero bytes) copies; 4 non-zero bytes, and 1, 3, 5 or 7 bytes,
+/// are `SampleEntryBox`.
 #[test]
 fn entry_tail() {
     let _g = serial();
     let src = fixture("unspec.mov");
-    let (_, entry) = entry_child(&src, b"hvcC");
-    let be = |f: &[u8], at: usize| u32::from_be_bytes(f[at..at + 4].try_into().unwrap());
-    let with = |tail: &[u8]| {
-        let mut f = src.clone();
-        let end = entry + be(&f, entry) as usize;
-        let mut at = entry + 8;
-        for kind in [
-            b"hvc1", b"stsd", b"stbl", b"minf", b"mdia", b"trak", b"moov",
-        ] {
-            at = f[..at].windows(4).rposition(|w| w == kind).unwrap();
-            let size = be(&f, at - 4) + tail.len() as u32;
-            f[at - 4..at].copy_from_slice(&size.to_be_bytes());
-        }
-        f.splice(end..end, tail.iter().copied());
-        copy(&f, &cap360()).err()
-    };
+    let with = |tail: &[u8]| copy(&grown(&src, b"hvcC", tail), &cap360()).err();
     assert_eq!(with(&[0; 4]), None);
     let refused = Some(Error::Unsupported(Unsupported::SampleEntryBox));
     assert_eq!(with(&[0, 0, 0, 1]), refused);
     for n in [1, 3, 5, 7] {
         assert_eq!(with(&vec![0; n]), refused, "{n}");
     }
+}
+
+// H.264 (`avc1`) sources.
+
+/// `h264_full.mp4` is `m4_full.mp4` with H.264: B-frames, 120 of 240 frames kept, two fragments.
+#[test]
+fn h264_b_frames_with_audio() {
+    let _g = serial();
+    audio_and_raw("h264_full.mp4", 120, 2);
+}
+
+/// Two slices a picture, cropped, the codes from the VUI.
+#[test]
+fn h264_cropped_multi_slice() {
+    let _g = serial();
+    let (frames, ..) = check("h264_slices.mov", (320, 180), 0);
+    assert_eq!(frames.len(), 3);
+    assert!(has_udu(&frames[0]));
+    for f in &frames {
+        let c = &f.color;
+        assert_eq!(
+            (
+                c.color_primaries,
+                c.transfer_characteristics,
+                c.matrix_coefficients
+            ),
+            (1, 1, 1)
+        );
+        assert_eq!(f.bit_depth, 8);
+    }
+}
+
+/// The matrix of the first `tkhd` (version 0).
+fn tkhd_matrix(file: &[u8]) -> &[u8] {
+    let at = file.windows(4).position(|w| w == b"tkhd").unwrap() + 4;
+    assert_eq!(file[at], 0, "tkhd version");
+    &file[at + 40..at + 76]
+}
+
+#[test]
+fn h264_rotation_kept() {
+    let _g = serial();
+    let (_, _, file) = check("h264_rot.mov", (320, 180), 0);
+    let src = fixture("h264_rot.mov");
+    assert_eq!(tkhd_matrix(&file), tkhd_matrix(&src));
+    let plain = fixture("h264_slices.mov");
+    assert_ne!(tkhd_matrix(&src), tkhd_matrix(&plain), "rotated");
+}
+
+#[test]
+fn h264_refused() {
+    let _g = serial();
+    let code = |f: &[u8]| copy(f, &cap360()).err();
+    // High 10 is a profile of its own.
+    assert_eq!(
+        code(&fixture("h264_hi10.mov")),
+        Some(Error::Unsupported(Unsupported::ChromaOrDepth))
+    );
+    // Interlace is the decoder's refusal: an interlaced `fiel`, if the muxer wrote one, is made
+    // progressive here, so the probe does not refuse the entry first.
+    let mut f = fixture("h264_i.mov");
+    if let Some(at) = f.windows(4).rposition(|w| w == b"fiel") {
+        f[at + 4..at + 6].copy_from_slice(&[1, 0]);
+    }
+    assert_eq!(code(&f), Some(Error::Unsupported(Unsupported::Codec)));
+    // The second picture without its second slice: not copied with a hole.
+    let f = edited_file("h264_slices.mov", 1, |s| {
+        let (at, _) = *nals(s).last().unwrap();
+        s.truncate(at - 4);
+    });
+    assert_eq!(
+        code(&f),
+        Some(Error::Malformed("picture not covered by its slices"))
+    );
+}
+
+/// The whole `kind` child of the video sample entry of `file`.
+fn child_box(file: &[u8], kind: &[u8; 4]) -> Vec<u8> {
+    let (at, _) = entry_child(file, kind);
+    let n = u32::from_be_bytes(file[at..at + 4].try_into().unwrap()) as usize;
+    file[at..at + n].to_vec()
+}
+
+/// Each entry takes its own codec record only: an `hvc1` entry with an `avcC` as well, and an
+/// `avc1` entry with an `hvcC` as well, are `SampleEntryBox`; an `avc1` entry with a Dolby
+/// Vision record is `DolbyVision`.
+#[test]
+fn codec_record_of_the_other_codec_refused() {
+    let _g = serial();
+    let (hevc, avc) = (fixture("unspec.mov"), fixture("h264_slices.mov"));
+    let (avcc, hvcc) = (child_box(&avc, b"avcC"), child_box(&hevc, b"hvcC"));
+    let dvvc = boxed(b"dvvC", &[0; 24]);
+    let code = |f: Vec<u8>| copy(&f, &cap360()).err();
+    let entry = Some(Error::Unsupported(Unsupported::SampleEntryBox));
+    assert_eq!(code(grown(&hevc, b"hvcC", &avcc)), entry);
+    assert_eq!(code(grown(&avc, b"avcC", &hvcc)), entry);
+    assert_eq!(
+        code(grown(&avc, b"avcC", &dvvc)),
+        Some(Error::Unsupported(Unsupported::DolbyVision))
+    );
 }
 
 #[test]

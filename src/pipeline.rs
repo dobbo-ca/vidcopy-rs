@@ -1,5 +1,5 @@
-//! The AV1 copy: demux, HEVC decode, keep or drop, scale, AV1 encode, mux (`docs/pipeline.md`,
-//! Order of operations).
+//! The AV1 copy: demux, HEVC or H.264 decode, keep or drop, scale, AV1 encode, mux
+//! (`docs/pipeline.md`, Order of operations).
 //!
 //! Three walks over the source timestamps (A: end and class; B: kept frames, `g_min`, `s_max`;
 //! C: the samples in decode order, with a timeline that says keep or drop for each output
@@ -28,7 +28,7 @@ use crate::{
 };
 
 const MIB: usize = 1 << 20;
-/// The `max_alloc` shares (`docs/pipeline.md`, Budgets): demux, HEVC decode, scaler, vidcopy's
+/// The `max_alloc` shares (`docs/pipeline.md`, Budgets): demux, video decode, scaler, vidcopy's
 /// own frame buffers, AV1 encode and the writer.
 const DEMUX: usize = 64 * MIB;
 const DECODE: usize = 352 * MIB;
@@ -69,8 +69,8 @@ fn key_interval(rate: Option<(u32, u32)>) -> u32 {
 
 /// The most bytes of raw metadata boxes a source may have.
 const RAW_CAP: u64 = 16 << 20;
-/// The largest single box vidcopy reads whole: the headers, `hvcC`, `pasp`, `mdcv`, `clli`,
-/// `amve`.
+/// The largest single box vidcopy reads whole: the headers, `hvcC`, `avcC`, `pasp`, `mdcv`,
+/// `clli`, `amve`.
 const BOX_CAP: u64 = 1 << 20;
 /// The top-level and track boxes the copy rebuilds, left out of the raw-metadata size.
 const REBUILT: [isobmff::FourCc; 14] = [
@@ -89,11 +89,11 @@ const REBUILT: [isobmff::FourCc; 14] = [
     isobmff::FourCc(*b"dinf"),
     isobmff::FourCc(*b"vmhd"),
 ];
-/// The video sample entry children the copy takes, each at most once (`colr` only `nclx` or
-/// `nclc`, `fiel` only progressive, `dvcC`/`dvvC` for a Dolby Vision source).
-const ENTRY_CHILDREN: [&[u8; 4]; 11] = [
-    b"hvcC", b"colr", b"pasp", b"clap", b"mdcv", b"clli", b"amve", b"btrt", b"fiel", b"dvcC",
-    b"dvvC",
+/// The video sample entry children the copy takes besides the codec configuration
+/// ([`config_kind`]), each at most once (`colr` only `nclx` or `nclc`, `fiel` only progressive,
+/// `dvcC`/`dvvC` for a Dolby Vision source).
+const ENTRY_CHILDREN: [&[u8; 4]; 10] = [
+    b"colr", b"pasp", b"clap", b"mdcv", b"clli", b"amve", b"btrt", b"fiel", b"dvcC", b"dvvC",
 ];
 
 const TIMING: Error = Error::Unsupported(Unsupported::Timing("timing"));
@@ -112,21 +112,21 @@ const WRITER: Error = Error::Malformed("writer");
 const SAMPLE_BYTES: Error = Error::Malformed("sample bytes");
 const UNIT: Error = Error::Malformed("av1 unit");
 
-/// Writes the AV1 copy of the HEVC video in `src`: the body (the movie fragments) goes to
-/// `av1_body` as it is made and the head (`ftyp`, `moov`, `sidx`) is returned with the copy's
+/// Writes the AV1 copy of the HEVC or H.264 video in `src`: the body (the movie fragments) goes
+/// to `av1_body` as it is made and the head (`ftyp`, `moov`, `sidx`) is returned with the copy's
 /// size in bytes. The stored copy is the head followed by the body; on `Err` the caller discards
 /// the body (vidcopy only has a `Write`, so it cannot delete what the caller stored).
 ///
 /// A copy that saves less than 20% of the source file's bytes is `Err(KeepOriginal)` after it
 /// is written (`keep_check`): the caller discards the body and keeps the original.
 ///
-/// The source has one HEVC video track and any number of audio (`mp4a`, `apac`), timed metadata
-/// (`mebx`) and time code (`tmcd`) tracks, which isobmff copies byte for byte when it can
-/// (`CopiedTrack`), in source order; any other track is `TrackType`. The raw metadata boxes
-/// (`udta`, `meta`, `uuid`) and the `tref` of every track are copied byte for byte where isobmff
-/// places them (`RawHead`); one it cannot place, two `tref` boxes in a track, a `tref` naming a
-/// track the source does not have, or a `meta` whose `iloc` may point at file offsets is
-/// `Container`. A video `tapt` is scaled with the picture.
+/// The source has one HEVC (`hvc1`, `hev1`) or H.264 (`avc1`) video track and any number of
+/// audio (`mp4a`, `apac`), timed metadata (`mebx`) and time code (`tmcd`) tracks, which isobmff
+/// copies byte for byte when it can (`CopiedTrack`), in source order; any other track is
+/// `TrackType`. The raw metadata boxes (`udta`, `meta`, `uuid`) and the `tref` of every track are
+/// copied byte for byte where isobmff places them (`RawHead`); one it cannot place, two `tref`
+/// boxes in a track, a `tref` naming a track the source does not have, or a `meta` whose `iloc`
+/// may point at file offsets is `Container`. A video `tapt` is scaled with the picture.
 ///
 /// A Dolby Vision 8.4 source gives an AV1 Dolby Vision 10.4 copy (`docs/pipeline.md`, Dolby
 /// Vision).
@@ -241,6 +241,13 @@ fn encode<R: Read + Seek, W: Write>(
         max_threads: d,
         ..hevc::Limits::default()
     };
+    // One decode thread. h264-rs counts pictures over the decoder's life and hevc-rs per push,
+    // so its default cap would end a long video.
+    let h264_limits = h264::Limits {
+        max_alloc: DECODE,
+        max_pictures: usize::MAX,
+        ..h264::Limits::default()
+    };
     let av1_limits = av1::Limits {
         max_alloc: ENCODE,
         max_threads: e,
@@ -291,11 +298,12 @@ fn encode<R: Read + Seek, W: Write>(
         dolby::config(&read_box(&cell, x)?, k.0, cancel)?;
     }
     let dv = dv.is_some();
+    let avc = &entry.kind.0 == b"avc1";
     let config = entry
         .config()
-        .filter(|p| &p.kind.0 == b"hvcC")
+        .filter(|p| &p.kind.0 == config_kind(entry))
         .ok_or(CODEC)?;
-    let hvcc = read_box(&cell, config.range)?;
+    let record = read_box(&cell, config.range)?;
     let whole = |kind: &[u8; 4]| -> Result<Option<Vec<u8>>, Error> {
         kids.iter()
             .find(|(k, _)| &k.0 == kind)
@@ -308,22 +316,29 @@ fn encode<R: Read + Seek, W: Write>(
         whole(b"clli")?,
         whole(b"amve")?,
     );
-    let info = hevc::probe_hvcc(&hvcc, &hevc_limits)?;
-    check_format(&info)?;
-    check_hvcc_profile(
-        &hvcc,
-        info.profile_space,
-        info.tier_flag,
-        info.profile_idc,
-        info.profile_compatibility_flags,
-        info.profile_constraint_flags,
-        info.level_idc,
-    )?;
-    check_profile(
-        info.profile_idc,
-        info.profile_compatibility_flags,
-        info.profile_constraint_flags,
-    )?;
+    let info = if avc {
+        // The record's first SPS. Another profile, chroma format or depth, and interlace, are
+        // the decoder's refusals; the record's profile bytes are not compared.
+        h264_info(h264::probe_avcc(&record, &h264_limits)?)
+    } else {
+        let info = hevc::probe_hvcc(&record, &hevc_limits)?;
+        check_format(&info)?;
+        check_hvcc_profile(
+            &record,
+            info.profile_space,
+            info.tier_flag,
+            info.profile_idc,
+            info.profile_compatibility_flags,
+            info.profile_constraint_flags,
+            info.level_idc,
+        )?;
+        check_profile(
+            info.profile_idc,
+            info.profile_compatibility_flags,
+            info.profile_constraint_flags,
+        )?;
+        info
+    };
     let vui = info.vui.ok_or(if dv { DOLBY_PROFILE } else { COLOUR })?;
     if dv {
         dolby::base(info.bit_depth_luma, info.bit_depth_chroma, &vui)?;
@@ -618,15 +633,31 @@ fn encode<R: Read + Seek, W: Write>(
         cancel,
         id: track.id,
     };
-    let opts = hevc::Options {
-        metadata: true,
-        check_hash: false,
-        strict_sei: true,
-        ..hevc::Options::default()
+    // `metadata`: each picture carries its VUI and SEI messages.
+    let mut dec = if avc {
+        let opts = h264::Options {
+            metadata: true,
+            ..h264::Options::default()
+        };
+        let dec = h264::Decoder::with_avcc(&record, &opts, &h264_limits)?;
+        VideoDecoder::H264(Box::new(dec))
+    } else {
+        let opts = hevc::Options {
+            metadata: true,
+            check_hash: false,
+            strict_sei: true,
+            ..hevc::Options::default()
+        };
+        let dec = hevc::Decoder::with_hvcc(&record, &opts, &hevc_limits)?;
+        VideoDecoder::Hevc(Box::new(dec))
     };
-    let mut dec = hevc::Decoder::with_hvcc(&hvcc, &opts, &hevc_limits)?;
-    // lengthSizeMinusOne: the low 2 bits of hvcC byte 21 (the decoder checked the record).
-    let len_size = usize::from(hvcc.get(21).ok_or(CODEC)? & 3).saturating_add(1);
+    // Only an HEVC sample is scanned for a Dolby Vision RPU. lengthSizeMinusOne: the low 2 bits
+    // of hvcC byte 21 (the decoder checked the record).
+    let len_size = if avc {
+        None
+    } else {
+        Some(usize::from(record.get(21).ok_or(CODEC)? & 3).saturating_add(1))
+    };
     let mut sample = bufs.sample;
     for s in track.samples(sh, &demux, cancel) {
         if cancel.load(Ordering::Relaxed) {
@@ -634,7 +665,10 @@ fn encode<R: Read + Seek, W: Write>(
         }
         let s = s?;
         read_into(&cell, s.range, &mut sample)?;
-        let nal = dolby::rpu_nal(&sample, len_size, dv)?;
+        let nal = match len_size {
+            Some(n) => dolby::rpu_nal(&sample, n, dv)?,
+            None => None,
+        };
         if let (Some(c), Some(nal)) = (frames.carry.as_mut(), nal) {
             c.read(s.number, nal, cancel)?;
         }
@@ -701,9 +735,9 @@ fn threads(max_threads: usize) -> (usize, usize) {
     (d, t.saturating_sub(d).clamp(1, 8))
 }
 
-/// The probe of the movie (fail closed): the one HEVC video track. The audio (`soun`), timed
-/// metadata (`meta`) and time code (`tmcd`) tracks are checked by `CopiedTrack::read`, and the
-/// `tref` boxes by `RawHead::read`. An edit with a rate other than 1 on any track is
+/// The probe of the movie (fail closed): the one HEVC or H.264 video track. The audio (`soun`),
+/// timed metadata (`meta`) and time code (`tmcd`) tracks are checked by `CopiedTrack::read`, and
+/// the `tref` boxes by `RawHead::read`. An edit with a rate other than 1 on any track is
 /// `EditListRate`.
 fn probe(movie: &isobmff::Movie) -> Result<&Track, Error> {
     let mut video = movie.tracks.iter().filter(|t| &t.handler.0 == b"vide");
@@ -770,7 +804,7 @@ fn probe(movie: &isobmff::Movie) -> Result<&Track, Error> {
         return Err(CONTAINER);
     }
     match track.entries.as_slice() {
-        [e] if matches!(&e.kind.0, b"hvc1" | b"hev1") => Ok(track),
+        [e] if matches!(&e.kind.0, b"hvc1" | b"hev1" | b"avc1") => Ok(track),
         [e] if matches!(&e.kind.0, b"dvh1" | b"dvhe") => Err(DOLBY),
         _ => Err(CODEC),
     }
@@ -878,8 +912,18 @@ fn descriptor(s: &[u8], tag: u8) -> Option<&[u8]> {
     None
 }
 
-/// The sample entry children: the allow-list, each type at most once, and at most one Dolby
-/// Vision configuration record (`dvcC` or `dvvC`; two are `DolbyVisionProfile`).
+/// The codec configuration child of `entry`: `avcC` for `avc1`, `hvcC` for `hvc1` and `hev1`.
+fn config_kind(entry: &isobmff::SampleEntry) -> &'static [u8; 4] {
+    if &entry.kind.0 == b"avc1" {
+        b"avcC"
+    } else {
+        b"hvcC"
+    }
+}
+
+/// The sample entry children: the allow-list and the entry's own codec configuration, each type
+/// at most once, and at most one Dolby Vision configuration record (`dvcC` or `dvvC`; two are
+/// `DolbyVisionProfile`).
 fn check_entry(
     entry: &isobmff::SampleEntry,
     kids: &[(isobmff::FourCc, Extent)],
@@ -888,7 +932,8 @@ fn check_entry(
         return Err(Error::Unsupported(Unsupported::DolbyVisionProfile));
     }
     for (i, (k, _)) in kids.iter().enumerate() {
-        if !ENTRY_CHILDREN.contains(&&k.0) || kids.iter().take(i).any(|(p, _)| p == k) {
+        let known = &k.0 == config_kind(entry) || ENTRY_CHILDREN.contains(&&k.0);
+        if !known || kids.iter().take(i).any(|(p, _)| p == k) {
             return Err(ENTRY);
         }
     }
@@ -906,7 +951,7 @@ fn check_entry(
 /// The bytes of the entry after its last child: none, or the optional terminator of Apple's
 /// QuickTime File Format (Video sample description), exactly 4 zero bytes. isobmff-rs skips any
 /// tail under 8 bytes; every other tail is a malformed entry (`SampleEntryBox`), as the gate
-/// rules. An entry without children has no `hvcC` and is refused later (`Codec`).
+/// rules. An entry without children has no `hvcC` or `avcC` and is refused later (`Codec`).
 fn check_tail<R: Read + Seek>(
     r: &RefCell<R>,
     entry: &isobmff::SampleEntry,
@@ -1266,6 +1311,98 @@ impl Buffers {
     }
 }
 
+/// The source's video decoder. Both give their pictures in hevc's form, which the walk takes.
+enum VideoDecoder {
+    Hevc(Box<hevc::Decoder>),
+    H264(Box<h264::Decoder>),
+}
+
+impl VideoDecoder {
+    fn push(&mut self, sample: &[u8], tag: u64, cancel: &AtomicBool) -> Result<(), Error> {
+        match self {
+            Self::Hevc(d) => d.push(sample, tag, cancel)?,
+            Self::H264(d) => d.push(sample, tag, cancel)?,
+        }
+        Ok(())
+    }
+
+    fn pull(&mut self) -> Option<(u64, hevc::Picture)> {
+        match self {
+            Self::Hevc(d) => d.pull(),
+            Self::H264(d) => d.pull().map(|(tag, p)| (tag, h264_picture(p))),
+        }
+    }
+
+    fn flush(&mut self) -> Result<(), Error> {
+        match self {
+            Self::Hevc(d) => d.flush()?,
+            Self::H264(d) => d.flush()?,
+        }
+        Ok(())
+    }
+}
+
+/// H.264 stream facts in hevc's form. Its pictures are already cropped, so the coded size is the
+/// cropped one. The profile, tier and level fields are H.265's and are not read for H.264.
+fn h264_info(i: h264::Info) -> hevc::Info {
+    hevc::Info {
+        width: i.width,
+        height: i.height,
+        coded_width: i.width,
+        coded_height: i.height,
+        conformance_window: [0; 4],
+        // h264-rs takes 4:2:0 only.
+        chroma_format: hevc::ChromaFormat::Yuv420,
+        bit_depth_luma: i.bit_depth,
+        bit_depth_chroma: i.bit_depth,
+        profile_space: 0,
+        tier_flag: false,
+        profile_idc: 0,
+        profile_compatibility_flags: 0,
+        profile_constraint_flags: 0,
+        level_idc: 0,
+        vui: i.vui.map(|v| hevc::Vui {
+            aspect_ratio_idc: 0,
+            aspect_ratio: None,
+            video_format: 5,
+            video_full_range: v.video_full_range,
+            colour_primaries: v.colour_primaries,
+            transfer_characteristics: v.transfer_characteristics,
+            matrix_coeffs: v.matrix_coeffs,
+            chroma_sample_loc_type_top: v.chroma_sample_loc_type_top,
+            chroma_sample_loc_type_bottom: v.chroma_sample_loc_type_top,
+            default_display_window: None,
+        }),
+    }
+}
+
+/// An H.264 picture in hevc's form, its buffers moved.
+fn h264_picture(p: h264::Picture) -> hevc::Picture {
+    hevc::Picture {
+        info: h264_info(p.info),
+        planes: p
+            .planes
+            .into_iter()
+            .map(|p| hevc::Plane {
+                width: p.width,
+                height: p.height,
+                samples: hevc::Samples::U8(p.data),
+            })
+            .collect(),
+        poc: p.poc,
+        hash_ok: None,
+        sei: p
+            .sei
+            .into_iter()
+            .map(|m| hevc::SeiMessage {
+                suffix: false,
+                payload_type: m.payload_type,
+                payload: m.payload,
+            })
+            .collect(),
+    }
+}
+
 /// One presentation-order walk with the keep rule: each frame's decode number, `pts` and whether
 /// it is kept.
 struct Timeline<'a, R> {
@@ -1369,7 +1506,7 @@ struct Frames<'a, R> {
     /// message must equal.
     mdcv: Option<&'a [u8]>,
     clli: Option<&'a [u8]>,
-    /// The `hvcC` stream facts and VUI every picture must match.
+    /// The stream facts and VUI of the `hvcC` or `avcC` SPS, which every picture must match.
     src: hevc::Info,
     vui: hevc::Vui,
     color: av1::ColorInfo,
