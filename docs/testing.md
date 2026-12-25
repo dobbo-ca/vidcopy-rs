@@ -12,8 +12,9 @@ after it runs offline. A third job, `macos`, checks the QuickTime AAC copies wit
 
 ## Fixtures
 
-The pipeline tests read synthetic HEVC sources made in CI only, inside Docker, by one script,
-`tests/fixtures/make.sh`: ffmpeg's `testsrc2` (and `sine` for audio) encoded with libx265 and
+The pipeline tests read synthetic HEVC and H.264 sources made in CI only, inside Docker, by one script,
+`tests/fixtures/make.sh`: ffmpeg's `testsrc2` (and `sine` for audio) encoded with libx265, libx264 (ffmpeg's
+dependency, from the same snapshot; one thread, `cpu-independent`) and
 ffmpeg's AAC encoder, from Debian 12 packages at a pinned snapshot (`ffmpeg` 7:5.1.3-1,
 `libx265-199` 3.5-2+b1; the `fixture-tools` stage). x265 runs with no thread pool and one frame
 thread, the muxers are bit-exact, and the AAC fixtures run with `-cpuflags 0` (ffmpeg's C code
@@ -59,6 +60,14 @@ its fixture stage needs these exact versions too: the Debian packages above and 
 | `dv84_hev1.mp4` | `dv84.mp4` in a `hev1` entry | `dolby_vision_refused` |
 | `dv84_nal63.mp4` | `dv84.mp4` with a NAL unit of type 63 (`7E 01 80`) in the last sample | `dolby_vision_refused` |
 | `dv84_8bit.mp4` | `dv84.mp4`'s recipe with an 8-bit (Main) base layer, same RPUs and `dvvC` 8.4 | `dolby_vision_refused` |
+| `h264_full.mp4` | `m4_full.mp4` with H.264: 1280x720 at 60, 4 s, B-frames, AAC stereo, `avc1` in MP4 | `h264_b_frames_with_audio`: 120 frames, two fragments, audio and raw boxes byte for byte |
+| `h264_slices.mov` | 320x180 at 30, 3 frames, two slices a picture, cropped from 192 coded rows | 3 frames, codes 1, 1, 1; also with its second picture's second slice removed (`Malformed`), and with the other codec's record or a `dvvC` added to the entry (`SampleEntryBox`, `DolbyVision`) |
+| `h264_rot.mov` | `h264_slices.mov` with a `tkhd` matrix of 90 degrees | the copy keeps the matrix |
+| `h264_hi10.mov` | High 10 | `ChromaOrDepth` |
+| `h264_i.mov` | interlaced (MBAFF) | `Codec` |
+| `h264_gap.mov` | 320x180 at 30, 3 frames, closed GOP, decode order I P B | copies; with its P sample taken out of the media data and sample tables, `Malformed("frame_num gap")` |
+| `h264_open.mov` | 320x180 at 30, 8 frames, open GOPs of 4 with B-frames | copies; cut at its second I picture, `Codec` |
+| `h264_sar.mov` | 320x180 at 30, 3 frames, sample aspect ratio 4:3 in the VUI and `pasp` | the copy keeps `pasp`; without it, or with one of 1:1, `SampleEntryBox` |
 
 ffmpeg 5.1.3's MOV muxer writes `mdcv` and `clli` only from the input stream's side data, and
 no encoder sets it. So `hdr_boxes.mov` and the `pq_boxes` files are muxed twice: the x265 output with a top-level `mdcv`
@@ -252,7 +261,7 @@ information only: no score fails the job, only a measurement that cannot run.
 | `mdcv_edges` | `src/sei.rs` | the largest chromaticity (49999) and minimum luminance (2,621,439,999) that fit, one more (and `u32::MAX`) is `Unsupported(Sei)`; the largest maximum luminance; 23 and 25 bytes; rounding up and down |
 | `table` | `src/sei.rs` | dropped types give nothing; 5, 136, 147, 148 as private type 6 bytes; CLL byte for byte; T.35, frame packing and other types are `Sei`; the Dolby Vision T.35 prefix is `DolbyVision`; wrong CLL and MDCV sizes; the changed flag is set by 147, 148 and a new CLL, not by 5, 136 or the same CLL again |
 | `persisting_state_and_order` | `src/sei.rs` | MDCV, CLL, private order; a CLL on a dropped picture is carried on the next kept one and its UDU is not, and that picture reports the change; an error leaves the state unchanged |
-| `isobmff_mapping`, `hevc_mapping`, `av1_mapping`, `yuvscale_mapping` | `src/error.rs` | the error tables of [pipeline.md](pipeline.md), av1's `RateCap` as `Unsupported(RateCap)`; every audio sample table isobmff refuses, and a `traf` `sgpd` or `sbgp`, is `SampleTable` |
+| `isobmff_mapping`, `hevc_mapping`, `h264_mapping`, `av1_mapping`, `yuvscale_mapping` | `src/error.rs` | the error tables of [pipeline.md](pipeline.md), av1's `RateCap` as `Unsupported(RateCap)`; every audio sample table isobmff refuses, and a `traf` `sgpd` or `sbgp`, is `SampleTable` |
 | `keep_check_boundaries`, `keep_original_display` | `src/error.rs` | `keep_check`: exactly 80% (80 of 100, 800,000 of 1,000,000) and below it (80 of 101) pass and one byte more is `KeepOriginal(Measured, ..)`; 0 source bytes passes only an empty copy; `u64::MAX` in either place and at exactly 80% of it does not overflow; the Display text is codes and counts |
 | `budget_edge`, `thread_split` | `src/pipeline.rs` | the shares sum to 768 MiB, one byte less is `LimitExceeded`; the decode and encode thread split from 0 to 64 threads |
 | `params_range` | `src/pipeline.rs` | `q` 101 and `r` 3 are `Invalid("params")`; `q` 100 with `r` 2 passes the check |

@@ -1,5 +1,6 @@
-# Makes the pipeline test fixtures (docs/testing.md): small synthetic HEVC movies from ffmpeg's
-# test sources, encoded with libx265, then checks each against SHA256SUMS next to this script.
+# Makes the pipeline test fixtures (docs/testing.md): small synthetic HEVC and H.264 movies from
+# ffmpeg's test sources, encoded with libx265 and libx264 (ffmpeg's dependency, from the same
+# snapshot), then checks each against SHA256SUMS next to this script.
 #
 # CI only: the `fixtures` stage of .github/ci/Dockerfile runs it as `sh make.sh OUT_DIR` on a
 # Debian 12.0 image whose apt source is the snapshot of 2023-06-12, which pins the tools:
@@ -363,12 +364,63 @@ dv_mp4 dv84_720.hevc 24 hvc1 "$dv84" dv84_720.mp4
 dv_check dv84_720.mp4 hvc1 4
 rm p84.json p84.bin dv84.hevc dv84_nal63.hevc dv84_8bit.hevc dv84_720.hevc
 
+# H.264 (`avc1`): libx264 with one thread and `cpu-independent`, so the bytes do not depend on
+# the CPU.
+x264=threads=1:cpu-independent=1:colorprim=bt709:transfer=bt709:colormatrix=bt709
+mux264="-fflags +bitexact -flags:v +bitexact -map_metadata -1 -f mov"
+# h264_probe FILE ENTRIES LINE: ffprobe's ENTRIES of the video of FILE have the line LINE.
+h264_probe() {
+	ffprobe -v error -select_streams v:0 -show_entries "$2" -of default=nw=1 "$1" >h264_probe.txt
+	grep -qx "$3" h264_probe.txt ||
+		{ cat h264_probe.txt >&2; echo "error: $1 has no $3" >&2; exit 1; }
+	rm h264_probe.txt
+}
+# h264_full.mp4: m4_full.mp4 with H.264 (1280x720 at 60, 4 s, B-frames, AAC stereo, MP4).
+ff -cpuflags 0 -f lavfi -i testsrc2=size=1280x720:rate=60 \
+	-f lavfi -i sine=frequency=440:sample_rate=48000 \
+	-map 0:v -map 1:a -frames:v 240 -t 4 -pix_fmt yuv420p \
+	-c:v libx264 -preset fast $ffbt709 \
+	-x264-params "$x264:bframes=3:keyint=60:min-keyint=60:open-gop=0" \
+	$aac -fflags +bitexact -flags:v +bitexact -flags:a +bitexact -f mp4 h264_full.mp4
+h264_probe h264_full.mp4 stream=codec_tag_string codec_tag_string=avc1
+h264_probe h264_full.mp4 stream=has_b_frames 'has_b_frames=[1-9]'
+# Two slices a picture, cropped (180 of 192 coded rows): 320x180 at 30, 3 frames.
+ff -f lavfi -i testsrc2=size=320x180:rate=30 -frames:v 3 -pix_fmt yuv420p \
+	-c:v libx264 -preset fast $ffbt709 -x264-params "$x264:slices=2" $mux264 h264_slices.mov
+# The same stream, its tkhd matrix turned by 90 degrees.
+ff -i h264_slices.mov -map 0:v -c:v copy -metadata:s:v:0 rotate=90 $mux264 h264_rot.mov
+h264_probe h264_rot.mov stream_side_data=rotation rotation=90
+# Negatives: High 10, and interlaced (MBAFF).
+ff -f lavfi -i testsrc2=size=320x180:rate=30 -frames:v 3 -pix_fmt yuv420p10le \
+	-c:v libx264 -preset fast $ffbt709 -x264-params "$x264" $mux264 h264_hi10.mov
+h264_probe h264_hi10.mov stream=profile 'profile=High 10'
+ff -f lavfi -i testsrc2=size=320x180:rate=30 -frames:v 4 -pix_fmt yuv420p \
+	-c:v libx264 -preset fast $ffbt709 -x264-params "$x264:tff=1" $mux264 h264_i.mov
+h264_probe h264_i.mov frame=interlaced_frame interlaced_frame=1
+# Closed GOP, decode order I P B: the tests take the P picture out of the sample tables.
+ff -f lavfi -i testsrc2=size=320x180:rate=30 -frames:v 3 -pix_fmt yuv420p \
+	-c:v libx264 -preset fast $ffbt709 -x264-params "$x264:bframes=1:b-adapt=0" $mux264 h264_gap.mov
+h264_probe h264_gap.mov stream=has_b_frames has_b_frames=1
+# Open GOPs of 4 with B-frames: the tests cut it at its second I picture, which has a B picture
+# before it in presentation order.
+ff -f lavfi -i testsrc2=size=320x180:rate=30 -frames:v 8 -pix_fmt yuv420p \
+	-c:v libx264 -preset fast $ffbt709 \
+	-x264-params "$x264:bframes=1:b-adapt=0:keyint=4:min-keyint=4:scenecut=0:open-gop=1" \
+	$mux264 h264_open.mov
+h264_probe h264_open.mov stream=has_b_frames has_b_frames=1
+# Sample aspect ratio 4:3, in the VUI and in `pasp`.
+ff -f lavfi -i testsrc2=size=320x180:rate=30 -frames:v 3 -vf setsar=4/3 -pix_fmt yuv420p \
+	-c:v libx264 -preset fast $ffbt709 -x264-params "$x264" $mux264 h264_sar.mov
+h264_probe h264_sar.mov stream=sample_aspect_ratio sample_aspect_ratio=4:3
+
 files="m4.mov m4a.mov hdr.mov pq.mov unspec.mov two_video.mov audio.mov"
 files="$files m4_full.mp4 m4a_full.mp4 m4_8s.mov tapt.mov hdr_boxes.mov"
 files="$files bt601_625.mov bt601_525.mov pq_sei.mov pq_boxes.mov pq_boxes_differ.mov"
 files="$files pq_mdcv_differ.mov aac_v1.mov aac6_v1.mov aac_late.mov raw_v1.mov raw6_v1.mov"
 files="$files tc.mov dv84.mp4 dv84_60.mp4 dv81.mp4 dv84_hev1.mp4 dv84_nal63.mp4 dv84_8bit.mp4"
 files="$files dv84_b.mp4 dv84_720.mp4"
+files="$files h264_full.mp4 h264_slices.mov h264_rot.mov h264_hi10.mov h264_i.mov"
+files="$files h264_gap.mov h264_open.mov h264_sar.mov"
 echo "fixture SHA-256 (tests/fixtures/SHA256SUMS):"
 # shellcheck disable=SC2086
 sha256sum $files

@@ -74,14 +74,16 @@ pub enum Unsupported {
     /// (`q - 15r` for gate retry `r`, then 15 and 30 below it), or the frame it kept breaks the
     /// compressed-size bound or the 1 s window (`docs/cap.md`).
     RateCap,
-    /// An SEI message the copy does not carry (`docs/pipeline.md`).
+    /// An SEI message the copy does not carry (`docs/pipeline.md`), a time code in an H.264
+    /// picture timing message among them.
     Sei,
     /// No VUI, colour codes outside the allowed sets, codes that change between pictures, a
     /// source `colr` that differs from the VUI, or an MDCV or CLL SEI message that differs from
     /// the entry's `mdcv` or `clli`.
     Colour,
     /// Not 4:2:0, a luma or chroma depth other than 8 and 10, or none of Main, Main 10, Main Intra
-    /// and Main 10 Intra (H.265 A.3.2, A.3.3, A.3.5 Table A.2).
+    /// and Main 10 Intra (H.265 A.3.2, A.3.3, A.3.5 Table A.2). For H.264, a profile other than
+    /// Baseline, Main, Extended and High (High 10, 4:2:2 and 4:4:4 among them).
     ChromaOrDepth,
     /// The copy needs an AV1 level above 4.1.
     LevelLimit,
@@ -253,6 +255,36 @@ impl From<hevc::Error> for Error {
             E::MalformedSei => unsupported(Unsupported::Sei),
             // `hevc::Error` is non-exhaustive.
             _ => Self::Malformed("hevc"),
+        }
+    }
+}
+
+impl From<h264::Error> for Error {
+    fn from(e: h264::Error) -> Self {
+        use h264::Error as E;
+        match e {
+            // High 10, 4:2:2 and 4:4:4 are profiles of their own, so h264-rs refuses them by
+            // profile.
+            E::Unsupported("profile_idc" | "chroma_format_idc" | "bit depth") => {
+                unsupported(Unsupported::ChromaOrDepth)
+            }
+            // A time code in a picture timing SEI message, which the copy does not carry, and
+            // an SEI fault, after which the copy would lose the messages.
+            E::Unsupported("pic_timing clock timestamp") | E::MalformedSei => {
+                unsupported(Unsupported::Sei)
+            }
+            E::Unsupported(_) => unsupported(Unsupported::Codec),
+            E::WidthLimit
+            | E::HeightLimit
+            | E::PixelLimit
+            | E::PictureLimit
+            | E::AllocLimit
+            | E::OutOfMemory => Self::LimitExceeded,
+            E::Cancelled => Self::Cancelled,
+            E::InvalidData(what) => Self::Malformed(what),
+            E::NoPicture => Self::Malformed("no picture"),
+            // `h264::Error` is non-exhaustive.
+            _ => Self::Malformed("h264"),
         }
     }
 }
@@ -467,6 +499,33 @@ mod tests {
             (E::InvalidData("slice"), Error::Malformed("slice")),
             (E::InterSlice, Error::Malformed("inter slice")),
             (E::MalformedSei, code(Unsupported::Sei)),
+        ];
+        for (from, to) in cases {
+            assert_eq!(Error::from(from.clone()), to, "{from:?}");
+        }
+    }
+
+    #[test]
+    fn h264_mapping() {
+        use h264::Error as E;
+        let chroma = code(Unsupported::ChromaOrDepth);
+        let cases = [
+            (E::Unsupported("profile_idc"), chroma),
+            (E::Unsupported("chroma_format_idc"), chroma),
+            (E::Unsupported("bit depth"), chroma),
+            (E::Unsupported("interlace"), code(Unsupported::Codec)),
+            (E::Unsupported("FMO"), code(Unsupported::Codec)),
+            (
+                E::Unsupported("pic_timing clock timestamp"),
+                code(Unsupported::Sei),
+            ),
+            (E::MalformedSei, code(Unsupported::Sei)),
+            (E::AllocLimit, Error::LimitExceeded),
+            (E::PictureLimit, Error::LimitExceeded),
+            (E::OutOfMemory, Error::LimitExceeded),
+            (E::Cancelled, Error::Cancelled),
+            (E::InvalidData("slice"), Error::Malformed("slice")),
+            (E::NoPicture, Error::Malformed("no picture")),
         ];
         for (from, to) in cases {
             assert_eq!(Error::from(from.clone()), to, "{from:?}");

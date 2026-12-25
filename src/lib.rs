@@ -1,13 +1,14 @@
 //! Viewer copies of phone videos. This version has the rules that need only timestamps and sizes,
 //! and the AV1 pipeline (`docs/pipeline.md`):
 //!
-//! - [`encode_av1`]: the AV1 copy of an HEVC video (demux, decode, keep or drop, scale, encode,
-//!   mux; the AAC audio, timed metadata and time code tracks and the raw metadata boxes copied).
+//! - [`encode_av1`]: the AV1 copy of an HEVC or H.264 video (demux, decode, keep or drop, scale,
+//!   encode, mux; the AAC audio, timed metadata and time code tracks and the raw metadata boxes
+//!   copied).
 //! - [`rate`]: the frame-rate class, the target rate and the kept frames (`docs/rate.md`).
 //! - [`timing`]: the end of the source, where the copy's last frame ends.
 //! - [`scale`]: the copy's luma size and its chroma siting.
 //! - [`cap`]: the byte check of the AV1 copy (`docs/cap.md`) and the AV1 level table.
-//! - [`sei`]: HEVC SEI messages to AV1 metadata OBUs.
+//! - [`sei`]: HEVC and H.264 SEI messages to AV1 metadata OBUs.
 //! - [`Params`], [`Limits`], [`Head`], [`Copied`]: the types of the pipeline call; [`keep_check`],
 //!   [`Keep`], [`KeepStage`] and [`Pre`]: the 20% saving rule and the pre-check inputs.
 //!

@@ -8,6 +8,9 @@
 //!   message (4) with the Dolby Vision prefix is `Unsupported(DolbyVision)`.
 //! - 137, 144, 147 and 148 persist: every kept frame carries the latest message of each, dropped
 //!   pictures included, and the first kept frame after a change is coded as a key frame.
+//!
+//! H.264 messages come here too, by the same table: the carried types mean the same there.
+//! H.264's type 1 is picture timing, dropped here; h264-rs refuses one that holds a time code.
 
 use std::collections::HashSet;
 
