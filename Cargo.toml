@@ -28,3 +28,7 @@ fixtures = []
 [[test]]
 name = "pipeline"
 required-features = ["fixtures"]
+
+[[example]]
+name = "bench"
+required-features = ["fixtures"]
