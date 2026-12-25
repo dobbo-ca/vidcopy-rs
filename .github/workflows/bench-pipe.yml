@@ -1,0 +1,77 @@
+# Bench branch only: before/after timings of encode_av1. Not part of the change.
+name: bench-pipe
+on:
+  push:
+    branches: [bench-pipe-9c2e]
+permissions:
+  contents: read
+env:
+  BASE: ebaca70
+jobs:
+  check:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: { persist-credentials: false }
+      - run: rustup component add rustfmt clippy
+      - run: cargo fmt --check
+      - run: cargo clippy --locked --all-targets --all-features -- -D warnings
+        if: ${{ !cancelled() }}
+      - run: cargo test --locked
+        if: ${{ !cancelled() }}
+  bench:
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-24.04-arm, ubuntu-24.04]
+        input: [h264, sdr, hlg, hlg4k]
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: { persist-credentials: false, fetch-depth: 0 }
+      - name: Build before and after
+        run: |
+          set -euo pipefail
+          git worktree add /tmp/base "$BASE"
+          mkdir -p /tmp/base/examples /tmp/bin
+          cp examples/bench.rs /tmp/base/examples/
+          for v in base head; do
+            dir=$PWD; [ $v = base ] && dir=/tmp/base
+            (cd $dir && CARGO_TARGET_DIR=/tmp/target-$v cargo build --release --locked --features fixtures --example bench)
+            cp /tmp/target-$v/release/examples/bench /tmp/bin/$v
+          done
+      - name: Source
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq ffmpeg time > /dev/null
+          curl -fsSL -o /tmp/img.mov https://archive.org/download/img-4809_202609/IMG_4809.mov
+          echo "ef4d0537e81fbf7c3e1f52160d0d4931128cdd9cfcd3e624d53b7f1a78d7d13a  /tmp/img.mov" | sha256sum -c
+          ff() { ffmpeg -nostdin -hide_banner -loglevel error -y -i /tmp/img.mov -t 10 -map 0:v:0 -map_metadata -1 "$@" /tmp/in.mov; }
+          x265() { echo "colorprim=$1:transfer=$2:colormatrix=$3:range=limited"; }
+          hlg="zscale=tin=bt709:min=bt709:pin=bt709:rin=limited:t=linear:npl=100,format=gbrpf32le,zscale=p=bt2020:t=arib-std-b67:m=bt2020nc:r=limited,format=yuv420p10le"
+          hlgargs="-c:v libx265 -preset fast -tag:v hvc1 -color_primaries bt2020 -color_trc arib-std-b67 -colorspace bt2020nc -color_range tv -x265-params $(x265 bt2020 arib-std-b67 bt2020nc)"
+          case "${{ matrix.input }}" in
+            h264) ff -c copy ;;
+            sdr) ff -c:v libx265 -preset fast -pix_fmt yuv420p -tag:v hvc1 -color_primaries bt709 -color_trc bt709 -colorspace bt709 -color_range tv -x265-params "$(x265 bt709 bt709 bt709)" ;;
+            hlg) ff -vf "$hlg" $hlgargs ;;
+            hlg4k) ff -vf "$hlg,scale=iw*2:ih*2" $hlgargs ;;
+          esac
+          ffprobe -hide_banner -v error -select_streams v:0 -show_entries stream=codec_name,width,height,pix_fmt,color_transfer,nb_frames -of compact /tmp/in.mov
+      - name: Time
+        run: |
+          set -euo pipefail
+          lscpu | grep -E '^(Architecture|CPU\(s\)|Model name)'
+          run() { echo -n "$1 threads=$2 "; /usr/bin/time -f "cpu_s=%U+%S rss_kb=%M" -o /tmp/time /tmp/bin/$1 /tmp/in.mov /tmp/$1-$2.mp4 $2 | tr '\n' ' '; cat /tmp/time; }
+          for rep in 1 2 3; do run base 4; run head 4; done
+          run head 1
+          run head 2
+          run base 2
+          sha256sum /tmp/*.mp4
+          cmp /tmp/base-4.mp4 /tmp/head-4.mp4
+          cmp /tmp/base-4.mp4 /tmp/head-1.mp4
+          cmp /tmp/base-4.mp4 /tmp/head-2.mp4
+          cmp /tmp/base-2.mp4 /tmp/head-2.mp4
+          echo identical
