@@ -2221,14 +2221,8 @@ fn one_thread_gives_the_same_copy() {
                 ..Limits::default()
             };
             let (mut body, cancel) = (Vec::new(), AtomicBool::new(false));
-            let c = encode_av1_unchecked(
-                Cursor::new(&src),
-                &mut body,
-                &cap360(),
-                &limits,
-                &cancel,
-            )
-            .unwrap();
+            let c = encode_av1_unchecked(Cursor::new(&src), &mut body, &cap360(), &limits, &cancel)
+                .unwrap();
             [c.head, body].concat()
         };
         assert!(at(1) == at(4), "{name}");

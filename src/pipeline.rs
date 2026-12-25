@@ -1693,19 +1693,21 @@ impl Encoder {
 
     /// Waits for the units of what the thread holds; none when it holds nothing.
     fn take(&mut self) -> Result<Vec<av1::Unit>, Error> {
-        match self {
-            Self::Beside {
-                outputs,
-                busy,
-                spare,
-                ..
-            } if std::mem::take(busy) => {
-                let (units, planes) = outputs.recv().map_err(|_| THREAD)?;
-                *spare = planes;
-                units
-            }
-            _ => Ok(Vec::new()),
+        let Self::Beside {
+            outputs,
+            busy,
+            spare,
+            ..
+        } = self
+        else {
+            return Ok(Vec::new());
+        };
+        if !std::mem::take(busy) {
+            return Ok(Vec::new());
         }
+        let (units, planes) = outputs.recv().map_err(|_| THREAD)?;
+        *spare = planes;
+        units
     }
 }
 
@@ -1884,11 +1886,7 @@ impl<R: Read + Seek> Frames<'_, R> {
             }
             // The frame's OBUs: a key unit also carries the sequence header.
             let sample_bytes = u64::try_from(unit.sample().len()).map_err(|_| TIMING)?;
-            let seq = if unit.key {
-                self.seq_len
-            } else {
-                0
-            };
+            let seq = if unit.key { self.seq_len } else { 0 };
             let seq = u64::try_from(seq).map_err(|_| TIMING)?;
             let size = cap::Encoded {
                 sample_bytes,
