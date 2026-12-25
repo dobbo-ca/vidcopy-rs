@@ -4,15 +4,17 @@
 //! Three walks over the source timestamps (A: end and class; B: kept frames, `g_min`, `s_max`;
 //! C: the samples in decode order, with a timeline that says keep or drop for each output
 //! picture), one reader shared by all of them. Nothing grows with the length of the source: the
-//! decoder's DPB is the only picture queue and the writer holds one 2 s fragment. The audio,
-//! timed metadata and time code tracks are copied sample for sample, walked alongside and pushed
-//! at each fragment cut.
+//! decoder's DPB is the only picture queue, the encoder's thread holds at most one frame and the
+//! writer holds one 2 s fragment. The audio, timed metadata and time code tracks are copied
+//! sample for sample, walked alongside and pushed at each fragment cut.
 
 use std::cell::{OnceCell, RefCell};
 use std::collections::VecDeque;
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::iter::Peekable;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{self, Receiver, SyncSender};
+use std::thread::{self, Scope};
 
 use isobmff::{
     Av1Track, Clap, CopiedTrack, Extent, MovieSpec, MovieWriter, Nclx, RawBoxes, RawHead, Sample,
@@ -111,6 +113,9 @@ const DOLBY_PROFILE: Error = Error::Unsupported(Unsupported::DolbyVisionProfile)
 const WRITER: Error = Error::Malformed("writer");
 const SAMPLE_BYTES: Error = Error::Malformed("sample bytes");
 const UNIT: Error = Error::Malformed("av1 unit");
+const PLANES: Error = Error::Malformed("planes");
+/// The encoder's thread is gone: it panicked, and its scope panics after the walk.
+const THREAD: Error = Error::Malformed("encoder thread");
 
 /// Writes the AV1 copy of the HEVC or H.264 video in `src`: the body (the movie fragments) goes
 /// to `av1_body` as it is made and the head (`ftyp`, `moov`, `sidx`) is returned with the copy's
@@ -135,8 +140,10 @@ const UNIT: Error = Error::Malformed("av1 unit");
 ///
 /// Memory is bounded by the `max_alloc` shares of `docs/pipeline.md` (768 MiB together; a
 /// smaller `limits.max_alloc` is `LimitExceeded` before anything is read). Threads: a quarter
-/// of `limits.max_threads` (at least 1) decode and scale, and up to 8 of the rest encode. The
-/// cancel flag is checked before every sample, and more often inside each crate.
+/// of `limits.max_threads` (at least 1) decode and scale, and up to 8 of the rest encode; with
+/// `max_threads` above 1 the encoder runs on its own thread, beside the decode and the scale of
+/// the next frame. The copy does not depend on the thread count. The cancel flag is checked
+/// before every sample, and more often inside each crate.
 ///
 /// # Errors
 ///
@@ -148,7 +155,8 @@ pub fn encode_av1<R: Read + Seek, W: Write>(
     limits: &Limits,
     cancel: &AtomicBool,
 ) -> Result<Copied, Error> {
-    let (copy, source_bytes) = encode(src, av1_body, params, limits, cancel, None, DEPTH)?;
+    let (copy, source_bytes) =
+        thread::scope(|s| encode(s, src, av1_body, params, limits, cancel, (None, DEPTH)))?;
     keep_check(source_bytes, copy.bytes).map_err(|e| match e {
         Error::KeepOriginal(k) => Error::KeepOriginal(Keep {
             pre: Some(copy.pre),
@@ -172,7 +180,8 @@ pub fn encode_av1_unchecked<R: Read + Seek, W: Write>(
     limits: &Limits,
     cancel: &AtomicBool,
 ) -> Result<Copied, Error> {
-    encode(src, av1_body, params, limits, cancel, None, DEPTH).map(|(copy, _)| copy)
+    thread::scope(|s| encode(s, src, av1_body, params, limits, cancel, (None, DEPTH)))
+        .map(|(copy, _)| copy)
 }
 
 /// [`encode_av1_unchecked`] with the frame hierarchy at `max_depth` instead of the copy's depth,
@@ -190,7 +199,8 @@ pub fn encode_av1_depth<R: Read + Seek, W: Write>(
     cancel: &AtomicBool,
     max_depth: u8,
 ) -> Result<Copied, Error> {
-    encode(src, av1_body, params, limits, cancel, None, max_depth).map(|(copy, _)| copy)
+    thread::scope(|s| encode(s, src, av1_body, params, limits, cancel, (None, max_depth)))
+        .map(|(copy, _)| copy)
 }
 
 /// [`encode_av1_unchecked`] at `speed`, with av1's rate cap at `max_bytes` a second, or with no
@@ -211,20 +221,21 @@ pub fn encode_av1_with<R: Read + Seek, W: Write>(
     max_bytes: Option<u64>,
     speed: av1::Speed,
 ) -> Result<Copied, Error> {
-    let knobs = Some((max_bytes, speed));
-    encode(src, av1_body, params, limits, cancel, knobs, DEPTH).map(|(copy, _)| copy)
+    let tune = (Some((max_bytes, speed)), DEPTH);
+    thread::scope(|s| encode(s, src, av1_body, params, limits, cancel, tune)).map(|(copy, _)| copy)
 }
 
 /// The copy and the source file's length. `knobs` (tests and data runs) replaces the level's
 /// rate cap with `max_bytes` (`None`: no cap and no byte check) and `Speed::Fast` with its speed.
-fn encode<R: Read + Seek, W: Write>(
+/// `scope` holds the encoder's thread (`Encoder::beside`).
+fn encode<'s, R: Read + Seek, W: Write>(
+    scope: &'s Scope<'s, '_>,
     src: R,
     av1_body: W,
     params: &Params,
     limits: &Limits,
-    cancel: &AtomicBool,
-    knobs: Option<(Option<u64>, av1::Speed)>,
-    max_depth: u8,
+    cancel: &'s AtomicBool,
+    (knobs, max_depth): (Option<(Option<u64>, av1::Speed)>, u8),
 ) -> Result<(Copied, u64), Error> {
     if params.q > 100 || params.r > 2 {
         return Err(Error::Invalid("params"));
@@ -519,7 +530,9 @@ fn encode<R: Read + Seek, W: Write>(
         };
         Some(yuvscale::Scaler::new(&spec, &scale_limits, cancel)?)
     };
-    let bufs = Buffers::new(src_size, size, depth, scaler.is_some(), max_sample, dv)?;
+    let mut bufs = Buffers::new(src_size, size, depth, scaler.is_some(), max_sample, dv)?;
+    // The encoder's own thread needs a second copy picture, and takes a thread of its own.
+    let spare = bufs.spare.take().filter(|_| limits.max_threads > 1);
     // The RPUs of a Dolby Vision source; L5 follows a size change only (the scaler also runs
     // for a chroma siting change alone).
     let scaled = (size != src_size).then_some((src_size, size));
@@ -576,6 +589,18 @@ fn encode<R: Read + Seek, W: Write>(
         return Err(Error::Malformed("av1 level"));
     }
     let av1c = [enc.av1c().as_slice(), enc.sequence_header()].concat();
+    let seq_len = enc.sequence_header().len();
+    let stream = Stream {
+        enc,
+        size,
+        depth,
+        color,
+        limits: av1_limits,
+    };
+    let encoder = match spare {
+        Some(spare) => Encoder::beside(scope, stream, spare, cancel)?,
+        None => Encoder::Here(Box::new(stream)),
+    };
 
     // Walk C with its timeline: decode order in, output order out.
     let mut frames = Frames {
@@ -589,15 +614,14 @@ fn encode<R: Read + Seek, W: Write>(
         sar: avc.then(|| pasp.as_deref().map(box_payload)),
         src: info.clone(),
         vui,
-        color,
         size,
         scaler,
         scale_limits,
         dst8: bufs.dst8,
         out16: bufs.out16,
         cap: bytecap,
-        enc,
-        av1_limits,
+        enc: encoder,
+        seq_len,
         p0,
         p_end,
         ts,
@@ -663,35 +687,36 @@ fn encode<R: Read + Seek, W: Write>(
         Some(usize::from(record.get(21).ok_or(CODEC)? & 3).saturating_add(1))
     };
     let mut sample = bufs.sample;
-    for s in track.samples(sh, &demux, cancel) {
-        if cancel.load(Ordering::Relaxed) {
-            return Err(Error::Cancelled);
-        }
-        let s = s?;
-        read_into(&cell, s.range, &mut sample)?;
-        let nal = match len_size {
-            Some(n) => dolby::rpu_nal(&sample, n, dv)?,
-            None => None,
-        };
-        if let (Some(c), Some(nal)) = (frames.carry.as_mut(), nal) {
-            c.read(s.number, nal, cancel)?;
-        }
-        // The tag carries the decode number: equal presentation times still have one order.
-        dec.push(&sample, s.number, cancel)?;
-        while let Some((tag, pic)) = dec.pull()? {
-            for k in frames.picture(tag, &pic)? {
-                out.push(k)?;
+    let walked = (|| -> Result<(), Error> {
+        for s in track.samples(sh, &demux, cancel) {
+            if cancel.load(Ordering::Relaxed) {
+                return Err(Error::Cancelled);
+            }
+            let s = s?;
+            read_into(&cell, s.range, &mut sample)?;
+            let nal = match len_size {
+                Some(n) => dolby::rpu_nal(&sample, n, dv)?,
+                None => None,
+            };
+            if let (Some(c), Some(nal)) = (frames.carry.as_mut(), nal) {
+                c.read(s.number, nal, cancel)?;
+            }
+            // The tag carries the decode number: equal presentation times still have one order.
+            dec.push(&sample, s.number, cancel)?;
+            while let Some((tag, pic)) = dec.pull()? {
+                frames.picture(tag, &pic, &mut out)?;
             }
         }
-    }
-    dec.flush()?;
-    while let Some((tag, pic)) = dec.pull()? {
-        for k in frames.picture(tag, &pic)? {
-            out.push(k)?;
+        dec.flush()?;
+        while let Some((tag, pic)) = dec.pull()? {
+            frames.picture(tag, &pic, &mut out)?;
         }
-    }
-    for k in frames.flush()? {
-        out.push(k)?;
+        frames.flush(&mut out)
+    })();
+    if let Err(e) = walked {
+        // A frame still with the encoder comes before the one that failed, so its error does too.
+        frames.drain(&mut out)?;
+        return Err(e);
     }
     // Every sample gives exactly one picture (PicOutputFlag 0 is caught here), and every RPU
     // went with its picture. An RPU whose picture is never output is not dropped early: the
@@ -1299,13 +1324,17 @@ fn read_box<R: Read + Seek>(r: &RefCell<R>, e: Extent) -> Result<Vec<u8>, Error>
 struct Buffers {
     dst8: Vec<u8>,
     out16: Vec<u16>,
+    /// A second copy picture, for an encoder on its own thread; `None` when the share does not
+    /// hold it.
+    spare: Option<Vec<u16>>,
     sample: Vec<u8>,
 }
 
 impl Buffers {
     /// One source picture (which the decoder hands over), the copy's planes as `u16`, the 8-bit
     /// scaled planes when 8-bit is scaled, the largest sample, and for a Dolby Vision source
-    /// (`dv`) its held RPUs and dovi-rs calls: within 128 MiB, or `LimitExceeded`.
+    /// (`dv`) its held RPUs and dovi-rs calls: within 128 MiB, or `LimitExceeded`. The second
+    /// copy picture is made only when it fits in the same 128 MiB.
     fn new(
         src: (u32, u32),
         dst: (u32, u32),
@@ -1341,11 +1370,21 @@ impl Buffers {
             return Err(LIMIT);
         }
         let alloc = |n: u64| usize::try_from(n).map_err(|_| LIMIT);
+        let two = n_dst
+            .checked_mul(2)
+            .and_then(|n| n.checked_add(need))
+            .is_some_and(|n| n <= FRAMES as u64);
         let mut b = Self {
             dst8: Vec::new(),
             out16: Vec::new(),
+            spare: None,
             sample: Vec::new(),
         };
+        if two {
+            let mut v = Vec::new();
+            v.try_reserve_exact(alloc(n_dst)?).map_err(|_| LIMIT)?;
+            b.spare = Some(v);
+        }
         b.dst8.try_reserve_exact(alloc(dst8)?).map_err(|_| LIMIT)?;
         b.dst8.resize(alloc(dst8)?, 0);
         b.out16
@@ -1535,6 +1574,141 @@ struct Kept {
     cut: bool,
 }
 
+/// One kept frame for the encoder.
+struct Input {
+    /// `[Y, U, V]` of the copy's size, one after the other.
+    planes: Vec<u16>,
+    pts: u64,
+    force_key: bool,
+    metadata: Vec<av1::Metadata>,
+}
+
+/// The copy's video encoder and what every frame of its stream shares.
+struct Stream {
+    enc: av1::VideoEncoder,
+    size: (u32, u32),
+    depth: u8,
+    color: av1::ColorInfo,
+    limits: av1::Limits,
+}
+
+impl Stream {
+    /// Encodes `input`, or with `None` flushes: the units that are ready.
+    fn run(&mut self, input: Option<&Input>, cancel: &AtomicBool) -> Result<Vec<av1::Unit>, Error> {
+        let Some(f) = input else {
+            return Ok(self.enc.flush(&self.limits, cancel)?);
+        };
+        let (w, h) = (usize_of(self.size.0)?, usize_of(self.size.1)?);
+        let c = w.div_ceil(2);
+        let luma = w.checked_mul(h).ok_or(PLANES)?;
+        let chroma = c.checked_mul(h.div_ceil(2)).ok_or(PLANES)?;
+        let frame = av1::VideoFrame {
+            image: av1::Image {
+                width: self.size.0,
+                height: self.size.1,
+                bit_depth: self.depth,
+                layout: av1::Layout::Yuv420,
+                planes: split3(&f.planes, luma, chroma).ok_or(PLANES)?,
+                strides: [w, c, c],
+                color: self.color,
+            },
+            pts: f.pts,
+            force_key: f.force_key,
+            metadata: &f.metadata,
+        };
+        Ok(self.enc.encode(&frame, &self.limits, cancel)?)
+    }
+}
+
+/// Where the encoder runs.
+enum Encoder {
+    /// On the caller's thread: `max_threads` 1, or no room for a second copy picture.
+    Here(Box<Stream>),
+    /// On its own thread, beside the decode and the scale of the next frame. The thread holds at
+    /// most one frame (or the flush) and ends when `inputs` is dropped.
+    Beside {
+        inputs: SyncSender<Option<Input>>,
+        /// The units of an input, and its planes back.
+        outputs: Receiver<(Result<Vec<av1::Unit>, Error>, Vec<u16>)>,
+        busy: bool,
+        /// The copy picture the thread does not hold.
+        spare: Vec<u16>,
+    },
+}
+
+impl Encoder {
+    /// Starts the encoder's thread in `scope`; a thread that does not start is `Io`.
+    fn beside<'s>(
+        scope: &'s Scope<'s, '_>,
+        mut stream: Stream,
+        spare: Vec<u16>,
+        cancel: &'s AtomicBool,
+    ) -> Result<Self, Error> {
+        let (inputs, rx) = mpsc::sync_channel::<Option<Input>>(1);
+        let (tx, outputs) = mpsc::sync_channel(1);
+        thread::Builder::new()
+            .spawn_scoped(scope, move || {
+                for input in rx {
+                    let units = stream.run(input.as_ref(), cancel);
+                    let planes = input.map_or_else(Vec::new, |f| f.planes);
+                    if tx.send((units, planes)).is_err() {
+                        break;
+                    }
+                }
+            })
+            .map_err(|e| Error::Io(e.kind()))?;
+        Ok(Self::Beside {
+            inputs,
+            outputs,
+            busy: false,
+            spare,
+        })
+    }
+
+    /// Gives the encoder `input`, or with `None` flushes it; [`Encoder::take`] must have been
+    /// called since the last `give`. Returns the units that are ready (beside, none: `take`
+    /// gives them) and a buffer for the next frame's planes.
+    fn give(
+        &mut self,
+        input: Option<Input>,
+        cancel: &AtomicBool,
+    ) -> Result<(Vec<av1::Unit>, Vec<u16>), Error> {
+        match self {
+            Self::Here(stream) => {
+                let units = stream.run(input.as_ref(), cancel)?;
+                Ok((units, input.map_or_else(Vec::new, |f| f.planes)))
+            }
+            Self::Beside {
+                inputs,
+                busy,
+                spare,
+                ..
+            } => {
+                inputs.send(input).map_err(|_| THREAD)?;
+                *busy = true;
+                Ok((Vec::new(), std::mem::take(spare)))
+            }
+        }
+    }
+
+    /// Waits for the units of what the thread holds; none when it holds nothing.
+    fn take(&mut self) -> Result<Vec<av1::Unit>, Error> {
+        match self {
+            Self::Beside {
+                outputs,
+                busy,
+                spare,
+                ..
+            } if std::mem::take(busy) => {
+                let (units, planes) = outputs.recv().map_err(|_| THREAD)?;
+                *spare = planes;
+                units
+            }
+            _ => Ok(Vec::new()),
+        }
+    }
+}
+
 /// A kept frame given to the encoder whose unit has not come out (at most two).
 struct Pending {
     pts: i64,
@@ -1567,7 +1741,6 @@ struct Frames<'a, R> {
     /// The stream facts and VUI of the `hvcC` or `avcC` SPS, which every picture must match.
     src: hevc::Info,
     vui: hevc::Vui,
-    color: av1::ColorInfo,
     size: (u32, u32),
     scaler: Option<yuvscale::Scaler>,
     scale_limits: yuvscale::Limits,
@@ -1575,8 +1748,9 @@ struct Frames<'a, R> {
     out16: Vec<u16>,
     /// `None` only in a data run with no rate cap.
     cap: Option<ByteCap>,
-    enc: av1::VideoEncoder,
-    av1_limits: av1::Limits,
+    enc: Encoder,
+    /// The length of the encoder's sequence header OBU.
+    seq_len: usize,
     p0: i64,
     p_end: i128,
     ts: u32,
@@ -1595,8 +1769,15 @@ impl<R: Read + Seek> Frames<'_, R> {
     /// One output picture: the order, format, colour and SEI checks, then for a kept frame the
     /// scale, the encode and the byte check. A kept frame is a key frame when it starts a
     /// fragment, when a persisting SEI message changed since the last kept frame, or when the
-    /// encoder's key interval since the last key frame is reached.
-    fn picture(&mut self, tag: u64, pic: &hevc::Picture) -> Result<Vec<Kept>, Error> {
+    /// encoder's key interval since the last key frame is reached. With the encoder on its own
+    /// thread, the frame before this one is byte checked and written here, before this one goes
+    /// in, so errors keep the order of the frames.
+    fn picture<W: Write>(
+        &mut self,
+        tag: u64,
+        pic: &hevc::Picture,
+        out: &mut Mux<'_, R, W>,
+    ) -> Result<(), Error> {
         let (pts, keep) = self.timeline.pair(tag)?;
         self.outputs = self.outputs.checked_add(1).ok_or(OUTPUT_COUNT)?;
         let i = &pic.info;
@@ -1622,7 +1803,7 @@ impl<R: Read + Seek> Frames<'_, R> {
             md.extend(c.frame(tag, keep, self.cancel)?);
         }
         if !keep {
-            return Ok(Vec::new());
+            return Ok(());
         }
         if self.next_kept != Some(pts) {
             return Err(Error::Malformed("timeline"));
@@ -1639,8 +1820,7 @@ impl<R: Read + Seek> Frames<'_, R> {
         let duration = u32::try_from(sub(end, i128::from(pts))?).map_err(|_| TIMING)?;
 
         let (w, h) = (usize_of(self.size.0)?, usize_of(self.size.1)?);
-        let c = w.div_ceil(2);
-        let planes = planes(
+        planes(
             pic,
             self.scaler.as_mut(),
             &self.scale_limits,
@@ -1649,15 +1829,6 @@ impl<R: Read + Seek> Frames<'_, R> {
             &mut self.out16,
             self.cancel,
         )?;
-        let img = av1::Image {
-            width: self.size.0,
-            height: self.size.1,
-            bit_depth: self.src.bit_depth_luma,
-            layout: av1::Layout::Yuv420,
-            planes,
-            strides: [w, c, c],
-            color: self.color,
-        };
         // The fragment cut comes before the encode: a fragment starts with a key frame.
         let frag = fragment(pts, self.p0, self.ts)?;
         let cut = frag > self.fragment;
@@ -1665,12 +1836,7 @@ impl<R: Read + Seek> Frames<'_, R> {
         let changed = std::mem::take(&mut self.persist_changed);
         // `p0` is the first kept frame's `pts`, so the encoder's clock starts at 0.
         let rel = u64::try_from(sub(i128::from(pts), i128::from(self.p0))?).map_err(|_| TIMING)?;
-        let frame = av1::VideoFrame {
-            image: img,
-            pts: rel,
-            force_key: cut || changed,
-            metadata: &md,
-        };
+        self.drain(out)?;
         self.pending.push_back(Pending {
             pts,
             rel,
@@ -1678,8 +1844,32 @@ impl<R: Read + Seek> Frames<'_, R> {
             duration,
             cut,
         });
-        let units = self.enc.encode(&frame, &self.av1_limits, self.cancel)?;
-        self.samples(units)
+        let input = Input {
+            planes: std::mem::take(&mut self.out16),
+            pts: rel,
+            force_key: cut || changed,
+            metadata: md,
+        };
+        let (units, next) = self.enc.give(Some(input), self.cancel)?;
+        self.out16 = next;
+        self.write(units, out)
+    }
+
+    /// Byte checks and writes what the encoder's thread holds, waiting for it.
+    fn drain<W: Write>(&mut self, out: &mut Mux<'_, R, W>) -> Result<(), Error> {
+        let units = self.enc.take()?;
+        self.write(units, out)
+    }
+
+    fn write<W: Write>(
+        &mut self,
+        units: Vec<av1::Unit>,
+        out: &mut Mux<'_, R, W>,
+    ) -> Result<(), Error> {
+        for k in self.samples(units)? {
+            out.push(k)?;
+        }
+        Ok(())
     }
 
     /// The samples of the units the encoder gave out. Each unit shows one kept frame and units
@@ -1695,7 +1885,7 @@ impl<R: Read + Seek> Frames<'_, R> {
             // The frame's OBUs: a key unit also carries the sequence header.
             let sample_bytes = u64::try_from(unit.sample().len()).map_err(|_| TIMING)?;
             let seq = if unit.key {
-                self.enc.sequence_header().len()
+                self.seq_len
             } else {
                 0
             };
@@ -1729,13 +1919,15 @@ impl<R: Read + Seek> Frames<'_, R> {
     }
 
     /// The units the encoder still holds at the end of the stream; every kept frame has one.
-    fn flush(&mut self) -> Result<Vec<Kept>, Error> {
-        let units = self.enc.flush(&self.av1_limits, self.cancel)?;
-        let kept = self.samples(units)?;
+    fn flush<W: Write>(&mut self, out: &mut Mux<'_, R, W>) -> Result<(), Error> {
+        self.drain(out)?;
+        let (units, _) = self.enc.give(None, self.cancel)?;
+        self.write(units, out)?;
+        self.drain(out)?;
         if !self.pending.is_empty() {
             return Err(OUTPUT_COUNT);
         }
-        Ok(kept)
+        Ok(())
     }
 }
 
@@ -1752,19 +1944,20 @@ fn split3_mut<T>(p: &mut [T], luma: usize, chroma: usize) -> Option<[&mut [T]; 3
     Some([y, u, v.get_mut(..chroma)?])
 }
 
-/// The copy's planes as `u16` (`av1::Image` takes `u16` at every depth): a 10-bit picture at
-/// identity size as it is; otherwise scaled (8-bit as `u8`) and written to `out`.
-fn planes<'p>(
-    pic: &'p hevc::Picture,
+/// The copy's planes into `out` as `u16` (`av1::Image` takes `u16` at every depth), Y, U and V
+/// one after the other: a 10-bit picture at identity size as it is; otherwise scaled (8-bit as
+/// `u8`).
+fn planes(
+    pic: &hevc::Picture,
     scaler: Option<&mut yuvscale::Scaler>,
     lim: &yuvscale::Limits,
     (w, h): (usize, usize),
     dst8: &mut [u8],
-    out: &'p mut Vec<u16>,
+    out: &mut Vec<u16>,
     cancel: &AtomicBool,
-) -> Result<[&'p [u16]; 3], Error> {
+) -> Result<(), Error> {
     use hevc::Samples::{U8, U16};
-    const BAD: Error = Error::Malformed("planes");
+    const BAD: Error = PLANES;
     let [y, u, v] = pic.planes.as_slice() else {
         return Err(CHROMA);
     };
@@ -1782,7 +1975,11 @@ fn planes<'p>(
     match (&y.samples, &u.samples, &v.samples) {
         (U16(a), U16(b), U16(c)) => {
             let Some(s) = scaler else {
-                return Ok([a.as_slice(), b.as_slice(), c.as_slice()]);
+                out.clear();
+                for (p, n) in [(a, luma), (b, chroma), (c, chroma)] {
+                    out.extend_from_slice(p.get(..n).ok_or(BAD)?);
+                }
+                return Ok(());
             };
             out.resize(total, 0);
             let [oy, ou, ov] = split3_mut(out.as_mut_slice(), luma, chroma).ok_or(BAD)?;
@@ -1826,8 +2023,7 @@ fn planes<'p>(
         }
         _ => return Err(CHROMA),
     }
-    let out: &'p [u16] = out;
-    split3(out, luma, chroma).ok_or(BAD)
+    Ok(())
 }
 
 /// One copied audio track's samples, in decode order, not yet written.
@@ -2429,6 +2625,14 @@ mod tests {
             Buffers::new((64, 64), (64, 64), 8, false, 128 << 20, false),
             Err(Error::LimitExceeded)
         ));
+        // The second copy picture, for the encoder's thread, only when the share holds it: a
+        // 64x64 8-bit copy needs 18,432 B and the second picture 12,288 B more.
+        let spare = |sample: u64| {
+            Buffers::new((64, 64), (64, 64), 8, false, sample, false).map(|b| b.spare.is_some())
+        };
+        assert_eq!(spare((128 << 20) - 30_720), Ok(true));
+        assert_eq!(spare((128 << 20) - 30_719), Ok(false));
+        assert_eq!(spare((128 << 20) - 18_432), Ok(false));
         // 96 MiB of sample fits, and with a Dolby Vision source's RPUs does not.
         let small = (64, 64);
         assert!(Buffers::new(small, small, 8, false, 96 << 20, false).is_ok());

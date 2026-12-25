@@ -2208,6 +2208,33 @@ fn encode_with_knobs() {
     );
 }
 
+/// The encoder on its own thread (`max_threads` above 1) gives the copy of one thread: an
+/// 8-bit copy through the scaler and a 10-bit one at its source size.
+#[test]
+fn one_thread_gives_the_same_copy() {
+    let _g = serial();
+    for name in ["m4.mov", "hdr.mov"] {
+        let src = fixture(name);
+        let at = |max_threads| {
+            let limits = Limits {
+                max_threads,
+                ..Limits::default()
+            };
+            let (mut body, cancel) = (Vec::new(), AtomicBool::new(false));
+            let c = encode_av1_unchecked(
+                Cursor::new(&src),
+                &mut body,
+                &cap360(),
+                &limits,
+                &cancel,
+            )
+            .unwrap();
+            [c.head, body].concat()
+        };
+        assert!(at(1) == at(4), "{name}");
+    }
+}
+
 /// The peak heap of a copy of `name` above the heap in use before it, and the copy. The body
 /// goes to a buffer reserved up front, so it adds nothing.
 fn peak(name: &str) -> (usize, Vec<u8>) {
