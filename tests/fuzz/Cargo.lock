@@ -90,7 +90,7 @@ dependencies = [
 [[package]]
 name = "h264"
 version = "0.1.0"
-source = "git+https://github.com/dobbo-ca/h264-rs?rev=eb731baf689b948fc1337f428c96f378ed421bce#eb731baf689b948fc1337f428c96f378ed421bce"
+source = "git+https://github.com/dobbo-ca/h264-rs?rev=108d2846d2289e4de188fa519ab0e56555cc9255#108d2846d2289e4de188fa519ab0e56555cc9255"
 
 [[package]]
 name = "hevc"

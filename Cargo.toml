@@ -13,7 +13,7 @@ publish = false
 isobmff = { git = "https://github.com/dobbo-ca/isobmff-rs", rev = "2cf031163211ab7c254b9a5c5db89a2a4ba73bf5" }
 hevc = { git = "https://github.com/dobbo-ca/hevc-rs", rev = "c148cdc2f5e2b50044946fe36dcd9cbb177e1d16" }
 # H.264 (`avc1`) sources; no dependencies.
-h264 = { git = "https://github.com/dobbo-ca/h264-rs", rev = "eb731baf689b948fc1337f428c96f378ed421bce" }
+h264 = { git = "https://github.com/dobbo-ca/h264-rs", rev = "108d2846d2289e4de188fa519ab0e56555cc9255" }
 # `unstable-video`: the video encoder (key and inter frames), whose API may change in any av1
 # release; the rev pin holds it.
 av1 = { git = "https://github.com/dobbo-ca/av1-rs", rev = "684dd201cc234c5d821a27e2b8a46f940c995efc", features = ["unstable-video"] }
