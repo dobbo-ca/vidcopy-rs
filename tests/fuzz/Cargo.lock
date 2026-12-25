@@ -11,7 +11,7 @@ checksum = "3bc62ac97cc33321f50863d514c3bc38a453947a8f9e781137e47c7401020aed"
 [[package]]
 name = "av1"
 version = "0.4.0"
-source = "git+https://github.com/dobbo-ca/av1-rs?rev=a0a1bdbf0a43b59e425a87fb0f00cd0d60f8e536#a0a1bdbf0a43b59e425a87fb0f00cd0d60f8e536"
+source = "git+https://github.com/dobbo-ca/av1-rs?rev=0e11faecb1ddb03c2d49d191e515bb30ab6dd991#0e11faecb1ddb03c2d49d191e515bb30ab6dd991"
 dependencies = [
  "isobmff 0.1.0 (git+https://github.com/dobbo-ca/isobmff-rs?rev=9f8248ccb47f7ef1ec8ac12d0a69fe7aacdf3c8a)",
 ]

@@ -16,7 +16,7 @@ hevc = { git = "https://github.com/dobbo-ca/hevc-rs", rev = "c148cdc2f5e2b500449
 h264 = { git = "https://github.com/dobbo-ca/h264-rs", rev = "0e15174e76716b309ad55c4e26b782d9f27510a5" }
 # `unstable-video`: the video encoder (key and inter frames), whose API may change in any av1
 # release; the rev pin holds it.
-av1 = { git = "https://github.com/dobbo-ca/av1-rs", rev = "a0a1bdbf0a43b59e425a87fb0f00cd0d60f8e536", features = ["unstable-video"] }
+av1 = { git = "https://github.com/dobbo-ca/av1-rs", rev = "0e11faecb1ddb03c2d49d191e515bb30ab6dd991", features = ["unstable-video"] }
 yuvscale = { git = "https://github.com/dobbo-ca/yuvscale-rs", rev = "2943356e592b63e25345e99e3fa1dd24482e6564", default-features = false }
 # Dolby Vision RPU, dvvC and T.35 carriage; the same rev as vidgate's.
 dovi = { git = "https://github.com/dobbo-ca/dovi-rs", rev = "3fe7e1ea96471beadb1f91366925cf329c15425a" }
