@@ -252,6 +252,9 @@ start with an IDR picture uses a 16-frame buffer until the first one and may not
 | H.264: interlace (`frame_mbs_only_flag` 0), FMO, SP and SI slices, data partitioning, an SVC, MVC or auxiliary picture NAL unit (walk C for the last three) | `Codec` |
 | H.264: a picture timing SEI message with a clock timestamp, or a malformed SEI NAL unit (walk C) | `Sei` |
 | H.264: a picture that its slices do not cover (walk C) | `Malformed` |
+| H.264: a sample aspect ratio in the VUI other than unspecified or 1:1, without a `pasp` of the same ratio (the copy carries no VUI; the codec record's SPS, then every picture in walk C) | `SampleEntryBox` |
+| H.264: a first picture that is not IDR, as in an open GOP cut at an I picture, whose leading B pictures would decode wrongly (walk C) | `Codec` |
+| H.264: a `frame_num` gap when the SPS does not set `gaps_in_frame_num_value_allowed_flag`: a lost reference picture (H.264 8.2.5.2; walk C) | `Malformed` |
 
 An absent chroma location counts as 0. The profile bytes of an `avcC` are not compared with its
 SPS, and an H.264 sample is not scanned for Dolby Vision RPUs (a `dvcC`/`dvvC` on an `avc1` entry

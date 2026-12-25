@@ -346,6 +346,9 @@ fn encode<R: Read + Seek, W: Write>(
     if !colour_allowed(&vui) || !colr_matches(entry.video.and_then(|v| v.colr), &vui) {
         return Err(COLOUR);
     }
+    if avc && !sar_kept(&vui, pasp.as_deref().map(box_payload)) {
+        return Err(ENTRY);
+    }
     let src_size = (info.width, info.height);
     if entry.size.map(|(w, h)| (u32::from(w), u32::from(h))) != Some(src_size) {
         return Err(ENTRY);
@@ -583,6 +586,7 @@ fn encode<R: Read + Seek, W: Write>(
         persist_changed: false,
         mdcv: mdcv.as_deref().map(box_payload),
         clli: clli.as_deref().map(box_payload),
+        sar: avc.then(|| pasp.as_deref().map(box_payload)),
         src: info.clone(),
         vui,
         color,
@@ -1072,6 +1076,49 @@ fn colour_allowed(v: &hevc::Vui) -> bool {
         && matches!(v.matrix_coeffs, 1 | 2 | 5 | 6 | 9)
 }
 
+/// The sample aspect ratio a VUI gives (Table E-1 of H.264), `None` when unspecified.
+fn vui_sar(v: &hevc::Vui) -> Option<(u32, u32)> {
+    // aspect_ratio_idc 1 to 16; 17 to 254 are reserved and count as unspecified.
+    const TABLE: [(u32, u32); 16] = [
+        (1, 1),
+        (12, 11),
+        (10, 11),
+        (16, 11),
+        (40, 33),
+        (24, 11),
+        (20, 11),
+        (32, 11),
+        (80, 33),
+        (18, 11),
+        (15, 11),
+        (64, 33),
+        (160, 99),
+        (4, 3),
+        (3, 2),
+        (2, 1),
+    ];
+    let (w, h) = match v.aspect_ratio_idc {
+        255 => v.aspect_ratio.map(|(w, h)| (u32::from(w), u32::from(h)))?,
+        n => *TABLE.get(usize::from(n).checked_sub(1)?)?,
+    };
+    (w > 0 && h > 0).then_some((w, h))
+}
+
+/// Whether the copy of an H.264 source keeps the VUI's sample aspect ratio. The copy's only
+/// source of it is the entry's `pasp` (`hSpacing`, `vSpacing`), so a ratio other than 1:1 needs
+/// a `pasp` of the same ratio.
+fn sar_kept(v: &hevc::Vui, pasp: Option<&[u8]>) -> bool {
+    let Some((w, h)) = vui_sar(v) else {
+        return true;
+    };
+    let word = |b: &[u8]| b.try_into().ok().map(u32::from_be_bytes).map(u64::from);
+    let pasp = pasp.and_then(|p| Some((word(p.get(..4)?)?, word(p.get(4..8)?)?)));
+    w == h
+        || pasp.is_some_and(|(x, y)| {
+            x > 0 && y > 0 && x.saturating_mul(h.into()) == y.saturating_mul(w.into())
+        })
+}
+
 /// The payload of a whole box: what follows its 8-byte header, or its 16-byte one with a
 /// `largesize`.
 fn box_payload(b: &[u8]) -> &[u8] {
@@ -1362,8 +1409,8 @@ fn h264_info(i: h264::Info) -> hevc::Info {
         profile_constraint_flags: 0,
         level_idc: 0,
         vui: i.vui.map(|v| hevc::Vui {
-            aspect_ratio_idc: 0,
-            aspect_ratio: None,
+            aspect_ratio_idc: v.aspect_ratio_idc,
+            aspect_ratio: v.aspect_ratio,
             video_format: 5,
             video_full_range: v.video_full_range,
             colour_primaries: v.colour_primaries,
@@ -1506,6 +1553,9 @@ struct Frames<'a, R> {
     /// message must equal.
     mdcv: Option<&'a [u8]>,
     clli: Option<&'a [u8]>,
+    /// For an H.264 source, the payload of the entry's `pasp`, which every picture's sample
+    /// aspect ratio must agree with (`sar_kept`); `None` for HEVC.
+    sar: Option<Option<&'a [u8]>>,
     /// The stream facts and VUI of the `hvcC` or `avcC` SPS, which every picture must match.
     src: hevc::Info,
     vui: hevc::Vui,
@@ -1552,6 +1602,9 @@ impl<R: Read + Seek> Frames<'_, R> {
         let vui = i.vui.ok_or(COLOUR)?;
         if colour_key(&vui) != colour_key(&self.vui) {
             return Err(COLOUR);
+        }
+        if self.sar.is_some_and(|pasp| !sar_kept(&vui, pasp)) {
+            return Err(ENTRY);
         }
         let (mut md, changed) = self.sei.update(&pic.sei)?;
         check_hdr_boxes(&pic.sei, self.mdcv, self.clli)?;
@@ -2011,6 +2064,44 @@ mod tests {
         assert!(colr_matches(nclx(1, 1, 1, true), &v));
         assert!(!colr_matches(nclx(1, 1, 1, false), &v));
         assert!(colr_matches(nclc(1, 1, 1), &v));
+    }
+
+    #[test]
+    fn sar_against_pasp() {
+        let vui = |idc, sar| hevc::Vui {
+            aspect_ratio_idc: idc,
+            aspect_ratio: sar,
+            video_format: 5,
+            video_full_range: false,
+            colour_primaries: 1,
+            transfer_characteristics: 1,
+            matrix_coeffs: 1,
+            chroma_sample_loc_type_top: 0,
+            chroma_sample_loc_type_bottom: 0,
+            default_display_window: None,
+        };
+        let pasp = |h: u32, v: u32| [h.to_be_bytes(), v.to_be_bytes()].concat();
+        // Unspecified or 1:1: nothing to keep.
+        for v in [
+            vui(0, None),
+            vui(1, None),
+            vui(17, None),
+            vui(255, Some((0, 3))),
+            vui(255, Some((5, 5))),
+        ] {
+            assert!(sar_kept(&v, None), "{v:?}");
+            assert!(sar_kept(&v, Some(&pasp(4, 3))), "{v:?}");
+        }
+        // 4:3 (idc 14, or Extended_SAR) needs a pasp of that ratio.
+        for v in [vui(14, None), vui(255, Some((4, 3)))] {
+            assert!(sar_kept(&v, Some(&pasp(4, 3))));
+            assert!(sar_kept(&v, Some(&pasp(8, 6))));
+            assert!(!sar_kept(&v, None));
+            assert!(!sar_kept(&v, Some(&pasp(1, 1))));
+            assert!(!sar_kept(&v, Some(&pasp(3, 4))));
+            assert!(!sar_kept(&v, Some(&pasp(0, 0))));
+            assert!(!sar_kept(&v, Some(&[0; 4])));
+        }
     }
 
     #[test]

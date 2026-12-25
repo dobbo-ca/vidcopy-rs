@@ -397,6 +397,21 @@ h264_probe h264_hi10.mov stream=profile 'profile=High 10'
 ff -f lavfi -i testsrc2=size=320x180:rate=30 -frames:v 4 -pix_fmt yuv420p \
 	-c:v libx264 -preset fast $ffbt709 -x264-params "$x264:tff=1" $mux264 h264_i.mov
 h264_probe h264_i.mov frame=interlaced_frame interlaced_frame=1
+# Closed GOP, decode order I P B: the tests take the P picture out of the sample tables.
+ff -f lavfi -i testsrc2=size=320x180:rate=30 -frames:v 3 -pix_fmt yuv420p \
+	-c:v libx264 -preset fast $ffbt709 -x264-params "$x264:bframes=1:b-adapt=0" $mux264 h264_gap.mov
+h264_probe h264_gap.mov stream=has_b_frames has_b_frames=1
+# Open GOPs of 4 with B-frames: the tests cut it at its second I picture, which has a B picture
+# before it in presentation order.
+ff -f lavfi -i testsrc2=size=320x180:rate=30 -frames:v 8 -pix_fmt yuv420p \
+	-c:v libx264 -preset fast $ffbt709 \
+	-x264-params "$x264:bframes=1:b-adapt=0:keyint=4:min-keyint=4:scenecut=0:open-gop=1" \
+	$mux264 h264_open.mov
+h264_probe h264_open.mov stream=has_b_frames has_b_frames=1
+# Sample aspect ratio 4:3, in the VUI and in `pasp`.
+ff -f lavfi -i testsrc2=size=320x180:rate=30 -frames:v 3 -vf setsar=4/3 -pix_fmt yuv420p \
+	-c:v libx264 -preset fast $ffbt709 -x264-params "$x264" $mux264 h264_sar.mov
+h264_probe h264_sar.mov stream=sample_aspect_ratio sample_aspect_ratio=4:3
 
 files="m4.mov m4a.mov hdr.mov pq.mov unspec.mov two_video.mov audio.mov"
 files="$files m4_full.mp4 m4a_full.mp4 m4_8s.mov tapt.mov hdr_boxes.mov"
@@ -405,6 +420,7 @@ files="$files pq_mdcv_differ.mov aac_v1.mov aac6_v1.mov aac_late.mov raw_v1.mov 
 files="$files tc.mov dv84.mp4 dv84_60.mp4 dv81.mp4 dv84_hev1.mp4 dv84_nal63.mp4 dv84_8bit.mp4"
 files="$files dv84_b.mp4 dv84_720.mp4"
 files="$files h264_full.mp4 h264_slices.mov h264_rot.mov h264_hi10.mov h264_i.mov"
+files="$files h264_gap.mov h264_open.mov h264_sar.mov"
 echo "fixture SHA-256 (tests/fixtures/SHA256SUMS):"
 # shellcheck disable=SC2086
 sha256sum $files

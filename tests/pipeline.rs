@@ -915,18 +915,23 @@ fn entry_child(file: &[u8], kind: &[u8; 4]) -> (usize, usize) {
 /// entry has.
 fn grown(src: &[u8], config: &[u8; 4], tail: &[u8]) -> Vec<u8> {
     let (_, entry) = entry_child(src, config);
-    let be = |f: &[u8], at: usize| u32::from_be_bytes(f[at..at + 4].try_into().unwrap());
     let mut f = src.to_vec();
-    let end = entry + be(&f, entry) as usize;
+    let end = entry + u32::from_be_bytes(f[entry..entry + 4].try_into().unwrap()) as usize;
+    resize_entry(&mut f, entry, tail.len() as i64);
+    f.splice(end..end, tail.iter().copied());
+    f
+}
+
+/// Adds `by` to the size of the video sample entry at `entry` and of each of its parents.
+fn resize_entry(f: &mut [u8], entry: usize, by: i64) {
+    let be = |f: &[u8], at: usize| u32::from_be_bytes(f[at..at + 4].try_into().unwrap());
     let mut at = entry + 8;
     let codec: [u8; 4] = f[entry + 4..entry + 8].try_into().unwrap();
     for kind in [&codec, b"stsd", b"stbl", b"minf", b"mdia", b"trak", b"moov"] {
         at = f[..at].windows(4).rposition(|w| w == kind).unwrap();
-        let size = be(&f, at - 4) + tail.len() as u32;
+        let size = (i64::from(be(f, at - 4)) + by) as u32;
         f[at - 4..at].copy_from_slice(&size.to_be_bytes());
     }
-    f.splice(end..end, tail.iter().copied());
-    f
 }
 
 /// The bytes after the last child of the video sample entry of `unspec.mov` (its `hvcC`): the
@@ -1043,6 +1048,139 @@ fn codec_record_of_the_other_codec_refused() {
         code(grown(&avc, b"avcC", &dvvc)),
         Some(Error::Unsupported(Unsupported::DolbyVision))
     );
+}
+
+/// `name` (a video-only MOV with `moov` last) with the video samples `gone` (decode numbers from
+/// 0) taken out of its media data and sample tables. The others keep their decode and
+/// presentation times, but the first one kept is decoded at 0.
+fn without_samples(name: &str, gone: std::ops::Range<usize>) -> Vec<u8> {
+    let mut f = fixture(name);
+    let cancel = AtomicBool::new(false);
+    let lim = isobmff::Limits::default();
+    let movie = isobmff::parse_movie(&f, &lim, &cancel).unwrap();
+    let kept: Vec<isobmff::Sample> = movie
+        .video_track()
+        .unwrap()
+        .samples(Cursor::new(&f), &lim, &cancel)
+        .map(Result::unwrap)
+        .enumerate()
+        .filter_map(|(i, s)| (!gone.contains(&i)).then_some(s))
+        .collect();
+    let n = kept.len() as u32;
+    // A box of version 0, no flags, and `words`.
+    let table = |kind: &[u8; 4], words: Vec<u32>| {
+        let words: Vec<u8> = words.iter().flat_map(|w| w.to_be_bytes()).collect();
+        boxed(kind, &[&[0; 4][..], &words].concat())
+    };
+    let (mut stts, mut ctts, mut stss) = (vec![n], vec![n], vec![0]);
+    let mut stsz = vec![0, n];
+    for (i, s) in kept.iter().enumerate() {
+        let delta = kept
+            .get(i + 1)
+            .map_or(s.duration, |next| (next.dts - s.dts) as u32);
+        stts.extend([1, delta]);
+        ctts.extend([1, s.cto as u32]);
+        stsz.push(s.range.length as u32);
+        if s.sync {
+            stss.push(i as u32 + 1);
+        }
+    }
+    stss[0] = stss.len() as u32 - 1;
+    let data: Vec<u8> = kept
+        .iter()
+        .flat_map(|s| bytes(&f, s.range).to_vec())
+        .collect();
+
+    let at = |f: &[u8], kind: &[u8; 4]| f.windows(4).rposition(|w| w == kind).unwrap() - 4;
+    let size = |f: &[u8], at: usize| u32::from_be_bytes(f[at..at + 4].try_into().unwrap()) as usize;
+    let (stbl, stsd) = (at(&f, b"stbl"), at(&f, b"stsd"));
+    let new = boxed(
+        b"stbl",
+        &[
+            f[stsd..stsd + size(&f, stsd)].to_vec(),
+            table(b"stts", stts),
+            table(b"ctts", ctts),
+            table(b"stsc", vec![1, 1, n, 1]),
+            table(b"stsz", stsz),
+            table(b"stco", vec![1, 0]),
+            table(b"stss", stss),
+        ]
+        .concat(),
+    );
+    let old = size(&f, stbl);
+    for kind in [b"moov", b"trak", b"mdia", b"minf"] {
+        let p = at(&f, kind);
+        let resized = (size(&f, p) + new.len() - old) as u32;
+        f[p..p + 4].copy_from_slice(&resized.to_be_bytes());
+    }
+    f.splice(stbl..stbl + old, new);
+    let stco = at(&f, b"stco") + 16;
+    let start = f.len() as u32 + 8;
+    f[stco..stco + 4].copy_from_slice(&start.to_be_bytes());
+    f.extend(boxed(b"mdat", &data));
+    f
+}
+
+/// A reference picture lost from the media data and the sample tables: every sample left gives
+/// one picture in presentation order, and the B picture would be decoded from the wrong one.
+#[test]
+fn h264_lost_reference_refused() {
+    let _g = serial();
+    let code = |gone| copy(&without_samples("h264_gap.mov", gone), &cap360()).err();
+    assert_eq!(code(0..0), None);
+    // Decode order I P B: the P picture.
+    assert_eq!(code(1..2), Some(Error::Malformed("frame_num gap")));
+}
+
+/// An open GOP cut at its second I picture: the B picture before it in presentation order refers
+/// to a picture that is gone.
+#[test]
+fn h264_open_gop_start_refused() {
+    let _g = serial();
+    let src = fixture("h264_open.mov");
+    let cancel = AtomicBool::new(false);
+    let lim = isobmff::Limits::default();
+    let movie = isobmff::parse_movie(&src, &lim, &cancel).unwrap();
+    let samples: Vec<isobmff::Sample> = movie
+        .video_track()
+        .unwrap()
+        .samples(Cursor::new(&src), &lim, &cancel)
+        .map(Result::unwrap)
+        .collect();
+    let cut = (1..samples.len()).find(|&i| samples[i].sync).unwrap();
+    let first = bytes(&src, samples[cut].range);
+    assert!(
+        nals(first).iter().all(|&(at, _)| first[at] & 0x1F != 5),
+        "not an IDR picture"
+    );
+    assert!(
+        samples[cut..].iter().any(|s| s.pts() < samples[cut].pts()),
+        "a leading picture"
+    );
+    let code = |gone| copy(&without_samples("h264_open.mov", gone), &cap360()).err();
+    assert_eq!(code(0..0), None);
+    assert_eq!(code(0..cut), Some(Error::Unsupported(Unsupported::Codec)));
+}
+
+/// A sample aspect ratio other than 1:1 in the VUI is kept only by a `pasp` of the same ratio.
+#[test]
+fn h264_sample_aspect_ratio() {
+    let _g = serial();
+    let src = fixture("h264_sar.mov");
+    let file = copy(&src, &cap360()).unwrap();
+    assert_eq!(child_box(&file, b"pasp"), child_box(&src, b"pasp"));
+    let refused = Some(Error::Unsupported(Unsupported::SampleEntryBox));
+    let (at, entry) = entry_child(&src, b"pasp");
+    // A `pasp` of 1:1, not the VUI's ratio.
+    let mut square = src.clone();
+    square[at + 8..at + 16].copy_from_slice(&[0, 0, 0, 1, 0, 0, 0, 1]);
+    assert_eq!(copy(&square, &cap360()).err(), refused);
+    // No `pasp`.
+    let mut none = src.clone();
+    let n = child_box(&src, b"pasp").len();
+    resize_entry(&mut none, entry, -(n as i64));
+    none.drain(at..at + n);
+    assert_eq!(copy(&none, &cap360()).err(), refused);
 }
 
 #[test]

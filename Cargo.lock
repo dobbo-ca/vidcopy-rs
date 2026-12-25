@@ -49,7 +49,7 @@ checksum = "0e9c71c2167ca323c882b99918929403426e2373ea17242ff5653e0d5e1058be"
 [[package]]
 name = "h264"
 version = "0.1.0"
-source = "git+https://github.com/dobbo-ca/h264-rs?rev=8b508eb01436fdec887bfd6d5f5bf64b1dcd2fdc#8b508eb01436fdec887bfd6d5f5bf64b1dcd2fdc"
+source = "git+https://github.com/dobbo-ca/h264-rs?rev=eb731baf689b948fc1337f428c96f378ed421bce#eb731baf689b948fc1337f428c96f378ed421bce"
 
 [[package]]
 name = "hevc"

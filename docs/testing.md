@@ -65,6 +65,9 @@ its fixture stage needs these exact versions too: the Debian packages above and 
 | `h264_rot.mov` | `h264_slices.mov` with a `tkhd` matrix of 90 degrees | the copy keeps the matrix |
 | `h264_hi10.mov` | High 10 | `ChromaOrDepth` |
 | `h264_i.mov` | interlaced (MBAFF) | `Codec` |
+| `h264_gap.mov` | 320x180 at 30, 3 frames, closed GOP, decode order I P B | copies; with its P sample taken out of the media data and sample tables, `Malformed("frame_num gap")` |
+| `h264_open.mov` | 320x180 at 30, 8 frames, open GOPs of 4 with B-frames | copies; cut at its second I picture, `Codec` |
+| `h264_sar.mov` | 320x180 at 30, 3 frames, sample aspect ratio 4:3 in the VUI and `pasp` | the copy keeps `pasp`; without it, or with one of 1:1, `SampleEntryBox` |
 
 ffmpeg 5.1.3's MOV muxer writes `mdcv` and `clli` only from the input stream's side data, and
 no encoder sets it. So `hdr_boxes.mov` and the `pq_boxes` files are muxed twice: the x265 output with a top-level `mdcv`
