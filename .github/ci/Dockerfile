@@ -197,7 +197,15 @@ COPY --from=dv-gate /report/gate.txt /gate.txt
 COPY --from=pipeline /out /macos/
 COPY --from=fixtures /fixtures/m4a_full.mp4 /fixtures/aac_v1.mov /fixtures/aac_late.mov /macos/
 
-# Fuzzing (fuzz.yml): nightly and cargo-fuzz, with the targets built into the image. The workflow
+# ci-cache.yml: the stages of the pipeline job that run no tests, in one build and cache export.
+FROM scratch AS warm
+COPY --from=toolchain /src/Cargo.lock /
+COPY --from=fixtures /fixtures /fixtures
+COPY --from=ssimulacra2 /usr/local/bin/ssimulacra2 /
+COPY --from=ffmpeg /opt/ffmpeg /ffmpeg
+COPY --from=vidgate /usr/local/bin/vidcopy_check /
+
+# Fuzzing (fuzz-run.yml): nightly and cargo-fuzz, with the targets built into the image. The workflow
 # runs it with `docker create` + `docker start`, so a BuildKit cache hit cannot skip the fuzzing.
 FROM toolchain AS fuzz-tools
 ENV CARGO_NET_OFFLINE=false
