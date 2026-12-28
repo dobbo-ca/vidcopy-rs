@@ -13,7 +13,8 @@ pub enum Error {
     LimitExceeded,
     /// The cancel flag was set.
     Cancelled,
-    /// The reader or the body writer failed; the kind of its error.
+    /// The reader or the body writer failed, or the encoder's thread did not start; the kind of
+    /// its error.
     Io(std::io::ErrorKind),
     /// The source breaks its format, or a crate rejected what vidcopy gave it (a bug). The
     /// detail is a static token of the crate that found it, or vidcopy's own.

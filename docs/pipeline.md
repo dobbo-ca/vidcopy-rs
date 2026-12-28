@@ -67,7 +67,11 @@ One reader serves every walk; nothing grows with the length of the source.
 1. Parameters, budget and threads. A `q` above 100 or an `r` above 2 is `Invalid("params")`,
    then `limits.max_alloc` below the shares' total is `LimitExceeded`, both before anything is
    read. With `T = limits.max_threads`: `d = max(1, T/4)` threads decode (hevc; h264 decodes on one) and
-   scale (yuvscale), `min(8, max(1, T - d))` encode (av1).
+   scale (yuvscale), `min(8, max(1, T - d))` encode (av1). With `T` above 1 the encoder runs
+   on its own thread, one of its threads, beside the decode and the scale of the next frame, so
+   at most `T` threads work at once; a thread that does not start is `Io(kind)`. The thread
+   holds one frame at a time: that frame is byte checked and written before the next goes in, so
+   the copy, and the error of a source that fails, do not depend on `T`.
 2. Probe: `read_movie`, then the checks of Probe (below). Each audio, timed metadata and time
    code track is read, in source order, by isobmff `CopiedTrack::read`, which refuses what it
    cannot copy (Errors, below), then the `esds` of each `mp4a` track is read (Probe, below), and
@@ -201,7 +205,7 @@ shows it.
 | demux | 64 MiB | each isobmff read call, its own 64 MiB; single boxes and audio samples read whole at most 1 MiB. What the copy holds throughout is not counted here: the raw boxes and audio entries and `hdlr`s are capped by the 16 MiB `MetadataSize` rule, the audio `sgpd` and `sbgp` copies only by their call's 64 MiB |
 | decode | 352 MiB | hevc or h264, its DPB the only picture queue |
 | scale | 32 MiB | yuvscale |
-| frames | 128 MiB | vidcopy's buffers: one source picture, the copy picture (8 and 16 bit), the largest sample; for a Dolby Vision source also the held RPUs (at most 32, each within one dovi-rs call's 1 MiB) and two dovi-rs calls, about 34 MiB more (Dolby Vision, below) |
+| frames | 128 MiB | vidcopy's buffers: one source picture, the copy picture (8 and 16 bit), the largest sample; a second 16-bit copy picture for the encoder's thread when the share holds it too, else the encoder runs on the caller's thread; for a Dolby Vision source also the held RPUs (at most 32, each within one dovi-rs call's 1 MiB) and two dovi-rs calls, about 34 MiB more (Dolby Vision, below) |
 | encode | 160 MiB | av1: the video encoder's stream (4 reference frames; at depth 1 also a fifth reference frame and the held source frame, the quarter-size planes of the latest, the timing and rate cap rings), held for the whole copy, plus one frame's working set |
 | mux | 32 MiB | isobmff writer, one 2 s fragment (audio included) |
 | total | 768 MiB | the least `max_alloc` a call accepts |

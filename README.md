@@ -40,7 +40,8 @@ Budgets: one copy needs `Limits::max_alloc` of at least 768 MiB, split as demux 
 352, scale 32, frame buffers 128, AV1 encode 160 and mux 32 MiB; a smaller value is
 `LimitExceeded` before anything is read. The peak does not grow with the length of the source
 (the pipeline tests compare a 2 s and an 8 s copy). A quarter of `max_threads` (at least 1)
-decode and scale, up to 8 of the rest encode.
+decode and scale, up to 8 of the rest encode; with `max_threads` above 1 the encoder runs on its
+own thread beside them.
 
 Licence: this crate is MIT. It depends on isobmff-rs, hevc-rs, h264-rs and av1-rs (Apache-2.0),
 yuvscale-rs (MIT) and rayon (MIT or Apache-2.0); the crate is not published (`publish = false`),
