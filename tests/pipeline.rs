@@ -1183,6 +1183,47 @@ fn h264_sample_aspect_ratio() {
     assert_eq!(copy(&none, &cap360()).err(), refused);
 }
 
+/// The same for HEVC, where walk C also checks the SPS in the samples: `tapt.mov` (4:3 in the VUI
+/// and `pasp`) without a `pasp` of that ratio, or with a 3:2 SPS in band, is refused.
+#[test]
+fn hevc_sample_aspect_ratio() {
+    let _g = serial();
+    let src = fixture("tapt.mov");
+    assert_eq!(copy(&src, &cap360()).err(), None);
+    let refused = Some(Error::Unsupported(Unsupported::SampleEntryBox));
+    let (at, entry) = entry_child(&src, b"pasp");
+    // A `pasp` of 1:1, not the VUI's ratio.
+    let mut square = src.clone();
+    square[at + 8..at + 16].copy_from_slice(&[0, 0, 0, 1, 0, 0, 0, 1]);
+    assert_eq!(copy(&square, &cap360()).err(), refused);
+    // No `pasp`.
+    let mut none = src.clone();
+    let n = child_box(&src, b"pasp").len();
+    resize_entry(&mut none, entry, -(n as i64));
+    none.drain(at..at + n);
+    assert_eq!(copy(&none, &cap360()).err(), refused);
+    // The `hvcC` SPS agrees with the `pasp`, one before the first slice does not. It is the
+    // `hvcC` SPS with `aspect_ratio_idc` 14 made 15: the one bit flip that reads that way.
+    let hvcc = child_box(&src, b"hvcC")[8..].to_vec();
+    let at = hvcc.windows(2).position(|w| w == [0x42, 0x01]).unwrap();
+    let len = usize::from(u16::from_be_bytes([hvcc[at - 2], hvcc[at - 1]]));
+    let ratio = |f: &[u8]| {
+        let info = hevc::probe_hvcc(f, &hevc::Limits::default()).ok()?;
+        Some(((info.width, info.height), info.vui?.aspect_ratio_idc))
+    };
+    assert_eq!(ratio(&hvcc), Some(((640, 360), 14)));
+    let sps = (0..len * 8)
+        .find_map(|bit| {
+            let mut f = hvcc.clone();
+            f[at + bit / 8] ^= 0x80 >> (bit % 8);
+            (ratio(&f) == Some(((640, 360), 15))).then(|| f[at..at + len].to_vec())
+        })
+        .unwrap();
+    let sps = [&(len as u32).to_be_bytes()[..], &sps].concat();
+    let f = edited_file("tapt.mov", 0, |s| *s = [&sps[..], s.as_slice()].concat());
+    assert_eq!(copy(&f, &cap360()).err(), refused);
+}
+
 #[test]
 fn source_entry_disagrees() {
     let _g = serial();

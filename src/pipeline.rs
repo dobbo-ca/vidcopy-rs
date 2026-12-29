@@ -357,7 +357,7 @@ fn encode<'s, R: Read + Seek, W: Write>(
     if !colour_allowed(&vui) || !colr_matches(entry.video.and_then(|v| v.colr), &vui) {
         return Err(COLOUR);
     }
-    if avc && !sar_kept(&vui, pasp.as_deref().map(box_payload)) {
+    if !sar_kept(&vui, pasp.as_deref().map(box_payload)) {
         return Err(ENTRY);
     }
     let src_size = (info.width, info.height);
@@ -611,7 +611,7 @@ fn encode<'s, R: Read + Seek, W: Write>(
         persist_changed: false,
         mdcv: mdcv.as_deref().map(box_payload),
         clli: clli.as_deref().map(box_payload),
-        sar: avc.then(|| pasp.as_deref().map(box_payload)),
+        pasp: pasp.as_deref().map(box_payload),
         src: info.clone(),
         vui,
         size,
@@ -1101,7 +1101,8 @@ fn colour_allowed(v: &hevc::Vui) -> bool {
         && matches!(v.matrix_coeffs, 1 | 2 | 5 | 6 | 9)
 }
 
-/// The sample aspect ratio a VUI gives (Table E-1 of H.264), `None` when unspecified.
+/// The sample aspect ratio a VUI gives (Table E-1 of H.264 and of H.265), `None` when
+/// unspecified.
 fn vui_sar(v: &hevc::Vui) -> Option<(u32, u32)> {
     // aspect_ratio_idc 1 to 16; 17 to 254 are reserved and count as unspecified.
     const TABLE: [(u32, u32); 16] = [
@@ -1129,9 +1130,9 @@ fn vui_sar(v: &hevc::Vui) -> Option<(u32, u32)> {
     (w > 0 && h > 0).then_some((w, h))
 }
 
-/// Whether the copy of an H.264 source keeps the VUI's sample aspect ratio. The copy's only
-/// source of it is the entry's `pasp` (`hSpacing`, `vSpacing`), so a ratio other than 1:1 needs
-/// a `pasp` of the same ratio.
+/// Whether the copy keeps the VUI's sample aspect ratio. The copy's only source of it is the
+/// entry's `pasp` (`hSpacing`, `vSpacing`), so a ratio other than 1:1 needs a `pasp` of the same
+/// ratio.
 fn sar_kept(v: &hevc::Vui, pasp: Option<&[u8]>) -> bool {
     let Some((w, h)) = vui_sar(v) else {
         return true;
@@ -1739,9 +1740,9 @@ struct Frames<'a, R> {
     /// message must equal.
     mdcv: Option<&'a [u8]>,
     clli: Option<&'a [u8]>,
-    /// For an H.264 source, the payload of the entry's `pasp`, which every picture's sample
-    /// aspect ratio must agree with (`sar_kept`); `None` for HEVC.
-    sar: Option<Option<&'a [u8]>>,
+    /// The payload of the source entry's `pasp`, which every picture's sample aspect ratio must
+    /// agree with (`sar_kept`).
+    pasp: Option<&'a [u8]>,
     /// The stream facts and VUI of the `hvcC` or `avcC` SPS, which every picture must match.
     src: hevc::Info,
     vui: hevc::Vui,
@@ -1796,7 +1797,7 @@ impl<R: Read + Seek> Frames<'_, R> {
         if colour_key(&vui) != colour_key(&self.vui) {
             return Err(COLOUR);
         }
-        if self.sar.is_some_and(|pasp| !sar_kept(&vui, pasp)) {
+        if !sar_kept(&vui, self.pasp) {
             return Err(ENTRY);
         }
         let (mut md, changed) = self.sei.update(&pic.sei)?;
