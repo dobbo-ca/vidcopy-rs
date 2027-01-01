@@ -13,8 +13,8 @@ Vision 8.4 source gives an AV1 Dolby Vision 10.4 copy (Dolby Vision, below). The
 ## Dependencies
 
 The six crates are git dependencies pinned by `rev` (`Cargo.toml`); the only crates.io crate in
-the tree is `rayon`, through yuvscale. hevc-rs and av1-rs pin an older isobmff-rs rev, so the
-tree holds two isobmff copies and a demux fix needs a pin bump in each of them. h264-rs (H.264,
+the tree is `rayon`, through yuvscale. av1-rs pins an older isobmff-rs rev, so the tree holds
+two isobmff copies; hevc-rs pins the same rev, and a bump moves both. h264-rs (H.264,
 `avc1`) has no dependencies; vidgate-rs takes the same rev. av1-rs is built with
 its `unstable-video` feature, the video encoder (`VideoEncoder`), whose API may change in any
 av1-rs release; the rev pin holds it. dovi-rs (Dolby Vision RPUs, no dependencies) is pinned at
@@ -214,7 +214,8 @@ The decode share is for the largest stream of Level 5.1 or 5.2. hevc charges the
 keeps as references and the output copies that wait for their turn, at most
 `2 * MaxDpbSize` = 12 pictures together (H.265 A.4.2: 6 at the largest picture size). At
 4096x2176 and 10 bits, with the motion and block data, that is 323.0 MiB, plus the coded data of
-one picture and at most 1 MiB of SEI messages for each picture not yet output. A source of
+one picture and the SEI messages of each picture not yet output (at most 1 MiB of SEI NAL units
+for each sample, Probe). A source of
 Level 6 or above that needs more is `LimitExceeded`.
 
 h264-rs documents a peak of 216 MB for the largest stream of Level 5.2; a stream that does not
@@ -256,6 +257,7 @@ start with an IDR picture uses a 16-frame buffer until the first one and may not
 | H.264: a `profile_idc` other than 66, 77, 88 and 100 (High 10, 4:2:2 and 4:4:4 are profiles of their own), High with a chroma format or depth other than 8-bit 4:2:0 | `ChromaOrDepth` |
 | H.264: interlace (`frame_mbs_only_flag` 0), FMO, SP and SI slices, data partitioning, an SVC, MVC or auxiliary picture NAL unit (walk C for the last three) | `Codec` |
 | H.264: a picture timing SEI message with a clock timestamp, or a malformed SEI NAL unit (walk C) | `Sei` |
+| more than 1 MiB of SEI NAL units in a sample, counted with the samples without a slice before it, before they are decoded (walk C) | `Sei` |
 | H.264: a picture that its slices do not cover (walk C) | `Malformed` |
 | A sample aspect ratio in the VUI other than unspecified or 1:1, without a `pasp` of the same ratio (the copy carries no VUI; the codec record's SPS, then every picture in walk C) | `SampleEntryBox` |
 | H.264: a first picture that is not IDR, as in an open GOP cut at an I picture, whose leading B pictures would decode wrongly (walk C) | `Codec` |
@@ -306,7 +308,8 @@ no crate's error maps to it). Each crate's error maps as follows.
 | | `RateCap` (a frame over the rate cap at `quality`, minus 15 and minus 30) | `Unsupported(RateCap)` |
 | | `AllocLimit`, `OutOfMemory`, `WidthLimit`, `HeightLimit`, `PixelLimit` | `LimitExceeded` |
 | | `Cancelled` | `Cancelled` |
-| | `InvalidInput(d)`, `Invalid(d)`, `Unsupported(d)`, `Container(d)`; `MetadataLimit`; `Truncated`; `InterFrame` | `Malformed(d)`; `Malformed("av1 metadata limit")`; `Malformed("truncated")`; `Malformed("inter frame")`. vidcopy only encodes, so these are bugs. |
+| | `MetadataLimit` (one frame's SEI metadata) | `Unsupported(Sei)` |
+| | `InvalidInput(d)`, `Invalid(d)`, `Unsupported(d)`, `Container(d)`; `Truncated`; `InterFrame` | `Malformed(d)`; `Malformed("truncated")`; `Malformed("inter frame")`. vidcopy only encodes, so these are bugs. |
 | yuvscale | `Invalid(d)`; `Upscale` | `Malformed(d)`; `Malformed("upscale")` |
 | | `PixelLimit`, `AllocLimit`, `OutOfMemory` | `LimitExceeded` |
 | | `Cancelled` | `Cancelled` |
@@ -349,8 +352,7 @@ messages after the fault.
 A decoded picture hash (132 in a suffix SEI NAL unit) that cannot be checked is `Unsupported(Sei)`
 too, also from `strict_sei`: two hashes of one `hash_type` with different values on a picture, a
 hash without a picture (before the first slice of a sample, or after an end of sequence), a length
-that is not one value per plane, a `hash_type` above 2, and a hash past the 1 MiB of messages hevc
-keeps per picture. Hashes of different types and exact repeats are dropped as above; a suffix SEI
+that is not one value per plane, and a `hash_type` above 2. Hashes of different types and exact repeats are dropped as above; a suffix SEI
 in the `hvcC` has no picture and is not read.
 
 The time code goes into the private type only: av1-rs does not write `metadata_type` 5

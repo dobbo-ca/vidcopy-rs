@@ -121,32 +121,30 @@ impl ByteCap {
             return Err(PTS_ORDER);
         }
         let start = sub(i128::from(pts), i128::from(self.ts))?;
-        while let Some(&(p, b)) = self.window.front() {
-            if i128::from(p) > start {
-                break;
-            }
-            self.window.pop_front();
-            self.sum = self.sum.saturating_sub(u128::from(b));
-        }
-        if self.window.len() >= WINDOW_CAP {
+        // The window changes only once the frame passes: what leaves it is counted first.
+        let gone = self
+            .window
+            .partition_point(|&(p, _)| i128::from(p) <= start);
+        let held = self
+            .window
+            .iter()
+            .take(gone)
+            .fold(self.sum, |s, &(_, b)| s.saturating_sub(u128::from(b)));
+        if self.window.len().saturating_sub(gone) >= WINDOW_CAP {
             return Err(WINDOW_FULL);
         }
-        if !self.fits(e, delta)? {
+        if !self.fits(held, e, delta)? {
             return Err(RATE_CAP);
         }
+        let sum = held.checked_add(u128::from(e.sample_bytes)).ok_or(TIMING)?;
+        self.window.drain(..gone);
         self.window.push_back((pts, e.sample_bytes));
-        self.sum = self
-            .sum
-            .checked_add(u128::from(e.sample_bytes))
-            .ok_or(TIMING)?;
+        self.sum = sum;
         Ok(())
     }
 
-    fn fits(&self, e: Encoded, delta: Option<u64>) -> Result<bool, Error> {
-        let window = self
-            .sum
-            .checked_add(u128::from(e.sample_bytes))
-            .ok_or(TIMING)?;
+    fn fits(&self, held: u128, e: Encoded, delta: Option<u64>) -> Result<bool, Error> {
+        let window = held.checked_add(u128::from(e.sample_bytes)).ok_or(TIMING)?;
         if mul(8, window)? > mul(u128::from(self.level.cap_kbps), 1000)? {
             return Ok(false);
         }
@@ -320,6 +318,21 @@ mod tests {
         assert_eq!(m4().check(0, None, sized(0, 540_129)), Err(RATE_CAP));
         // The same frame with a gap breaks the per-unit bound.
         assert_eq!(m4().check(0, Some(20), sized(0, 540_128)), Err(RATE_CAP));
+    }
+
+    /// A refused frame changes nothing: what was accepted still counts for the next one.
+    #[test]
+    fn refused_frame_keeps_the_window() {
+        let refused = || {
+            let mut cap = m4();
+            assert_eq!(cap.check(0, None, sized(375_000, 0)), Ok(()));
+            assert_eq!(cap.check(600, None, sized(375_001, 0)), Err(RATE_CAP));
+            cap
+        };
+        // The 1 s window that ends at 1 still holds the 375,000 bytes at 0.
+        assert_eq!(refused().check(1, None, sized(375_000, 0)), Err(RATE_CAP));
+        // 0 is still the last accepted `pts`.
+        assert_eq!(refused().check(-5, None, sized(1, 0)), Err(PTS_ORDER));
     }
 
     #[test]

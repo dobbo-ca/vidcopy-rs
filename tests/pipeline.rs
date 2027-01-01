@@ -862,15 +862,64 @@ fn reserved_hash_type_refused() {
     assert_eq!(appended(&[hash(3, 12, 7)]), SEI);
 }
 
+/// A prefix or suffix SEI NAL unit of 40,000 empty filler messages (type 3): 80 KB that pass
+/// hevc's default `max_metadata` of 1 MiB, which counts a `SeiMessage` for each.
+fn fillers(nal_type: u8) -> Vec<u8> {
+    let nal = [&[nal_type << 1, 1][..], &[3, 0].repeat(40_000), &[0x80]].concat();
+    [&(nal.len() as u32).to_be_bytes()[..], &nal].concat()
+}
+
 #[test]
-fn hash_past_the_metadata_cap_refused() {
+fn hash_past_1_mib_of_messages_checked() {
     let _g = serial();
-    // hevc keeps 1 MiB of messages per picture, each its payload and its struct: the MD5 (49
-    // bytes), the filler (type 3) and the CRC (7 bytes) fill it, or pass it by one byte.
-    let filler = (1 << 20) - 3 * size_of::<hevc::SeiMessage>() - 49 - 7;
-    let with = |n: usize| appended(&[suffix_sei(3, &vec![0xFF; n]), hash(1, 6, 7)]);
-    assert_eq!(with(filler), None);
-    assert_eq!(with(filler + 1), SEI);
+    // The hash after the fillers is still read.
+    assert_eq!(appended(&[fillers(40), hash(1, 6, 7)]), None);
+    assert_eq!(appended(&[fillers(40), hash(1, 5, 7)]), SEI);
+}
+
+/// More than 1 MiB of SEI NAL units on a picture is refused, whatever the messages.
+#[test]
+fn sei_over_the_cap_refused() {
+    let _g = serial();
+    assert_eq!(appended(&[suffix_sei(3, &vec![0xFF; 1 << 20])]), SEI);
+}
+
+/// T.35 messages (type 4) the copy refuses: HDR10+, and the Dolby Vision prefix.
+const HDR10_PLUS: [u8; 9] = [0xB5, 0x00, 0x3C, 0x00, 0x01, 0x04, 0x01, 0x55, 0x55];
+const DOLBY_T35: [u8; 5] = [0xB5, 0x00, 0x3B, 0x01, 0x01];
+
+/// 1 MiB of messages on a picture (hevc's default `max_metadata`) does not hide the ones after
+/// it: a type outside the table is still refused, and a persisting one is still carried.
+#[test]
+fn sei_past_the_metadata_cap_is_not_dropped() {
+    let _g = serial();
+    let filler = fillers(39);
+    // Without its MD5 hash (the last NAL unit), as most sources are: `strict_sei` refuses a hash
+    // past the cap, which hides the drop.
+    let before = |extra: &[&[u8]]| {
+        let front = extra.concat();
+        edited_src(1, |s| {
+            let (at, _) = *nals(s).last().unwrap();
+            assert_eq!(s[at] >> 1, 40, "suffix SEI");
+            *s = [&front[..], &s[..at - 4]].concat();
+        })
+    };
+    let transfer = sei_nal(39, 147, &[18]);
+    let carried = |nals: &[&[u8]]| {
+        let c = copy(&before(nals), &cap360()).unwrap();
+        sync_and_private(&c, &[147, 18])
+    };
+    let refused = |nals: &[&[u8]]| copy(&before(nals), &cap360()).err();
+    let (plus, dolby) = (sei_nal(39, 4, &HDR10_PLUS), sei_nal(39, 4, &DOLBY_T35));
+    let dv = Some(Error::Unsupported(Unsupported::DolbyVision));
+    assert_eq!(refused(&[&filler]), None);
+    assert_eq!((refused(&[&plus]), refused(&[&dolby])), (SEI, dv));
+    let hidden = (
+        refused(&[&filler, &plus]),
+        refused(&[&filler, &dolby]),
+        carried(&[&filler, &transfer]),
+    );
+    assert_eq!(hidden, (SEI, dv, carried(&[&transfer])));
 }
 
 #[test]
