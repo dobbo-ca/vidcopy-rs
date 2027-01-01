@@ -13,8 +13,8 @@ Vision 8.4 source gives an AV1 Dolby Vision 10.4 copy (Dolby Vision, below). The
 ## Dependencies
 
 The six crates are git dependencies pinned by `rev` (`Cargo.toml`); the only crates.io crate in
-the tree is `rayon`, through yuvscale. hevc-rs and av1-rs pin an older isobmff-rs rev, so the
-tree holds two isobmff copies and a demux fix needs a pin bump in each of them. h264-rs (H.264,
+the tree is `rayon`, through yuvscale. av1-rs pins an older isobmff-rs rev, so the tree holds
+two isobmff copies; hevc-rs pins the same rev, and a bump moves both. h264-rs (H.264,
 `avc1`) has no dependencies; vidgate-rs takes the same rev. av1-rs is built with
 its `unstable-video` feature, the video encoder (`VideoEncoder`), whose API may change in any
 av1-rs release; the rev pin holds it. dovi-rs (Dolby Vision RPUs, no dependencies) is pinned at
