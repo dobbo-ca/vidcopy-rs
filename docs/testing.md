@@ -127,7 +127,8 @@ Suffix picture hash SEIs added to `unspec.mov` (`hash_*`, `hashes_*`, `two_hash_
 `reserved_hash_*`) are `Sei` for each rule of [pipeline.md](pipeline.md), and the same stream
 without the defect copies: two CRC values on one picture, a CRC before the first slice or after an
 end of sequence, a CRC of 5 or 2 bytes, and `hash_type` 3. Hashes of all three types with a
-repeat, a hash in the `hvcC`, and a hash after 1 MiB of messages on its picture copy.
+repeat, a hash in the `hvcC`, and a hash after 40,000 empty messages on its picture (over 1 MiB
+as hevc counts them) copy. More than 1 MiB of SEI NAL units on a picture is `Sei`.
 The `unspec.mov` video entry with 4 zero bytes after its last child (Apple's QuickTime
 terminator) copies; with `00 00 00 01`, or 1, 3, 5 or 7 zero bytes, it is `SampleEntryBox`.
 Cancel set when the copy seeks to the third video sample of `m4_full.mp4` is `Cancelled`. The peak heap of the `m4.mov` and `m4_8s.mov`

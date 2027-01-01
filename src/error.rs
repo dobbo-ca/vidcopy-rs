@@ -301,7 +301,8 @@ impl From<av1::Error> for Error {
                 Self::LimitExceeded
             }
             E::Cancelled => Self::Cancelled,
-            E::MetadataLimit => Self::Malformed("av1 metadata limit"),
+            // The source's SEI: more than av1 takes for one frame.
+            E::MetadataLimit => unsupported(Unsupported::Sei),
             E::InvalidInput(what)
             | E::Invalid(what)
             | E::Unsupported(what)
@@ -542,7 +543,7 @@ mod tests {
             (E::PixelLimit, Error::LimitExceeded),
             (E::Cancelled, Error::Cancelled),
             (E::InvalidInput("plane"), Error::Malformed("plane")),
-            (E::MetadataLimit, Error::Malformed("av1 metadata limit")),
+            (E::MetadataLimit, code(Unsupported::Sei)),
             (E::RateCap, code(Unsupported::RateCap)),
         ];
         for (from, to) in cases {

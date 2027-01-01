@@ -862,13 +862,26 @@ fn reserved_hash_type_refused() {
     assert_eq!(appended(&[hash(3, 12, 7)]), SEI);
 }
 
+/// A prefix or suffix SEI NAL unit of 40,000 empty filler messages (type 3): 80 KB that pass
+/// hevc's default `max_metadata` of 1 MiB, which counts a `SeiMessage` for each.
+fn fillers(nal_type: u8) -> Vec<u8> {
+    let nal = [&[nal_type << 1, 1][..], &[3, 0].repeat(40_000), &[0x80]].concat();
+    [&(nal.len() as u32).to_be_bytes()[..], &nal].concat()
+}
+
 #[test]
 fn hash_past_1_mib_of_messages_checked() {
     let _g = serial();
-    // A filler (type 3) that alone fills hevc's default 1 MiB: the hash after it is still read.
-    let filler = suffix_sei(3, &vec![0xFF; 1 << 20]);
-    assert_eq!(appended(&[filler.clone(), hash(1, 6, 7)]), None);
-    assert_eq!(appended(&[filler, hash(1, 5, 7)]), SEI);
+    // The hash after the fillers is still read.
+    assert_eq!(appended(&[fillers(40), hash(1, 6, 7)]), None);
+    assert_eq!(appended(&[fillers(40), hash(1, 5, 7)]), SEI);
+}
+
+/// More than 1 MiB of SEI NAL units on a picture is refused, whatever the messages.
+#[test]
+fn sei_over_the_cap_refused() {
+    let _g = serial();
+    assert_eq!(appended(&[suffix_sei(3, &vec![0xFF; 1 << 20])]), SEI);
 }
 
 /// T.35 messages (type 4) the copy refuses: HDR10+, and the Dolby Vision prefix.
@@ -880,9 +893,7 @@ const DOLBY_T35: [u8; 5] = [0xB5, 0x00, 0x3B, 0x01, 0x01];
 #[test]
 fn sei_past_the_metadata_cap_is_not_dropped() {
     let _g = serial();
-    // One filler message (type 3) that fills the 1 MiB with its struct.
-    let filler = vec![0xFF; (1 << 20) - size_of::<hevc::SeiMessage>()];
-    let filler = sei_nal(39, 3, &filler);
+    let filler = fillers(39);
     // Without its MD5 hash (the last NAL unit), as most sources are: `strict_sei` refuses a hash
     // past the cap, which hides the drop.
     let before = |extra: &[&[u8]]| {

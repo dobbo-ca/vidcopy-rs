@@ -71,6 +71,9 @@ fn key_interval(rate: Option<(u32, u32)>) -> u32 {
 
 /// The most bytes of raw metadata boxes a source may have.
 const RAW_CAP: u64 = 16 << 20;
+/// The most bytes of SEI NAL units for one picture (`hold_sei`): what the decoder and vidcopy
+/// keep for each message is many times its bytes.
+const SEI_CAP: u64 = 1 << 20;
 /// The largest single box vidcopy reads whole: the headers, `hvcC`, `avcC`, `pasp`, `mdcv`,
 /// `clli`, `amve`.
 const BOX_CAP: u64 = 1 << 20;
@@ -250,8 +253,9 @@ fn encode<'s, R: Read + Seek, W: Write>(
     let hevc_limits = hevc::Limits {
         max_alloc: DECODE,
         max_threads: d,
-        // hevc drops a SEI message past this without an error; `max_alloc` bounds them too.
-        max_metadata: usize::MAX,
+        // hevc drops a SEI message past this without an error, so no picture may reach it:
+        // `hold_sei` refuses the source first.
+        max_metadata: 64 << 20,
         ..hevc::Limits::default()
     };
     // One decode thread. h264-rs counts pictures over the decoder's life and hevc-rs per push,
@@ -681,13 +685,11 @@ fn encode<'s, R: Read + Seek, W: Write>(
         let dec = hevc::Decoder::with_hvcc(&record, &opts, &hevc_limits)?;
         VideoDecoder::Hevc(Box::new(dec))
     };
-    // Only an HEVC sample is scanned for a Dolby Vision RPU. lengthSizeMinusOne: the low 2 bits
-    // of hvcC byte 21 (the decoder checked the record).
-    let len_size = if avc {
-        None
-    } else {
-        Some(usize::from(record.get(21).ok_or(CODEC)? & 3).saturating_add(1))
-    };
+    // lengthSizeMinusOne: the low 2 bits of hvcC byte 21 or avcC byte 4 (the decoder checked the
+    // record).
+    let len_byte = record.get(if avc { 4 } else { 21 }).ok_or(CODEC)?;
+    let len_size = usize::from(len_byte & 3).saturating_add(1);
+    let mut sei_held = 0u64;
     let mut sample = bufs.sample;
     let walked = (|| -> Result<(), Error> {
         for s in track.samples(sh, &demux, cancel) {
@@ -696,9 +698,13 @@ fn encode<'s, R: Read + Seek, W: Write>(
             }
             let s = s?;
             read_into(&cell, s.range, &mut sample)?;
-            let nal = match len_size {
-                Some(n) => dolby::rpu_nal(&sample, n, dv)?,
-                None => None,
+            // Before the decoder reads them: its work and vidcopy's grow with every message.
+            hold_sei(&sample, len_size, avc, &mut sei_held)?;
+            // Only an HEVC sample is scanned for a Dolby Vision RPU.
+            let nal = if avc {
+                None
+            } else {
+                dolby::rpu_nal(&sample, len_size, dv)?
             };
             if let (Some(c), Some(nal)) = (frames.carry.as_mut(), nal) {
                 c.read(s.number, nal, cancel)?;
@@ -764,6 +770,41 @@ fn threads(max_threads: usize) -> (usize, usize) {
     let t = max_threads.max(1);
     let d = t.checked_div(4).unwrap_or(0).max(1);
     (d, t.saturating_sub(d).clamp(1, 8))
+}
+
+/// Adds the bytes of the SEI NAL units of the sample `s` (NAL units after `len_size`-byte
+/// lengths) to `held`, and is `Unsupported(Sei)` past [`SEI_CAP`]. `held` starts again after a
+/// sample with a slice: samples with none leave their messages to the next picture.
+fn hold_sei(mut s: &[u8], len_size: usize, avc: bool, held: &mut u64) -> Result<(), Error> {
+    let mut slice = false;
+    while let Some((len, rest)) = s.split_at_checked(len_size) {
+        let n = len.iter().try_fold(0usize, |a, &b| {
+            a.checked_mul(256)?.checked_add(usize::from(b))
+        });
+        let Some((nal, tail)) = n.and_then(|n| rest.split_at_checked(n)) else {
+            break;
+        };
+        if let Some(&b) = nal.first() {
+            let (sei, vcl) = if avc {
+                (b & 0x1f == 6, matches!(b & 0x1f, 1 | 5))
+            } else {
+                let kind = (b >> 1) & 0x3f;
+                (matches!(kind, 39 | 40), kind < 32)
+            };
+            slice |= vcl;
+            if sei {
+                *held = held.saturating_add(nal.len() as u64);
+                if *held > SEI_CAP {
+                    return Err(Error::Unsupported(Unsupported::Sei));
+                }
+            }
+        }
+        s = tail;
+    }
+    if slice {
+        *held = 0;
+    }
+    Ok(())
 }
 
 /// The probe of the movie (fail closed): the one HEVC or H.264 video track. The audio (`soun`),
@@ -2839,6 +2880,32 @@ mod tests {
         assert_eq!(probe(&m).map(|_| ()), Err(CODEC));
         let probe = t.elapsed();
         assert!(probe < parse * 20, "probe {probe:?}, parse {parse:?}");
+    }
+
+    /// The SEI cap, HEVC and H.264: the bytes of one sample, with those of the samples without a
+    /// slice before it.
+    #[test]
+    fn sei_cap() {
+        let nal = |header: u8, len: u64| {
+            let mut v = (len as u32).to_be_bytes().to_vec();
+            v.resize(4 + len as usize, 0);
+            v[4] = header;
+            v
+        };
+        for (avc, sei, slice) in [
+            (false, 39 << 1, 1 << 1),
+            (false, 40 << 1, 19 << 1),
+            (true, 6, 5),
+        ] {
+            let mut held = 0;
+            let mut add = |s: &[Vec<u8>]| hold_sei(&s.concat(), 4, avc, &mut held);
+            let over = Err(Error::Unsupported(Unsupported::Sei));
+            assert_eq!(add(&[nal(sei, SEI_CAP), nal(slice, 2)]), Ok(()));
+            // A slice ends the count; samples without one add up.
+            assert_eq!(add(&[nal(sei, SEI_CAP / 2)]), Ok(()));
+            assert_eq!(add(&[nal(sei, SEI_CAP / 2)]), Ok(()));
+            assert_eq!(add(&[nal(sei, 1), nal(slice, 2)]), over);
+        }
     }
 
     #[test]
