@@ -250,6 +250,8 @@ fn encode<'s, R: Read + Seek, W: Write>(
     let hevc_limits = hevc::Limits {
         max_alloc: DECODE,
         max_threads: d,
+        // hevc drops a SEI message past this without an error; `max_alloc` bounds them too.
+        max_metadata: usize::MAX,
         ..hevc::Limits::default()
     };
     // One decode thread. h264-rs counts pictures over the decoder's life and hevc-rs per push,
@@ -842,7 +844,17 @@ fn probe(movie: &isobmff::Movie) -> Result<&Track, Error> {
 /// The box at `e` is one that `RawHead` copies at this level: a `udta` or `uuid` of the level,
 /// or a `meta` of the level or inside one of its `udta`.
 fn placed(level: &RawBoxes, e: Extent) -> bool {
-    level.udta.contains(&e) || level.uuid.contains(&e) || level.meta.iter().any(|m| m.whole == e)
+    // isobmff lists the boxes in file order.
+    let among = |v: &[Extent]| {
+        v.binary_search_by_key(&e.offset, |x| x.offset)
+            .is_ok_and(|i| v.get(i) == Some(&e))
+    };
+    among(&level.udta)
+        || among(&level.uuid)
+        || level
+            .meta
+            .binary_search_by_key(&e.offset, |m| m.whole.offset)
+            .is_ok_and(|i| level.meta.get(i).is_some_and(|m| m.whole == e))
 }
 
 /// An audio decode time `dts` (timescale `ats`) before a video presentation time `pts`
@@ -2811,6 +2823,22 @@ mod tests {
             probe_with(&[0, 0, 0, 8, b'X', b't', b'r', b'a']),
             Err(CONTAINER)
         );
+    }
+
+    /// The probe's work grows with the number of raw boxes, not its square: 20,000 empty `udta`
+    /// boxes (160 KB) take it no longer than 20 times what isobmff needs to parse them.
+    #[test]
+    fn probe_is_linear_in_raw_boxes() {
+        let file = [movie(), b"\0\0\0\x08udta".repeat(20_000)].concat();
+        let cancel = AtomicBool::new(false);
+        let t = std::time::Instant::now();
+        let m = isobmff::parse_movie(&file, &isobmff::Limits::default(), &cancel).unwrap();
+        let parse = t.elapsed();
+        let t = std::time::Instant::now();
+        // The test movie is av01, so a probe past the raw-box rules ends at `Codec`.
+        assert_eq!(probe(&m).map(|_| ()), Err(CODEC));
+        let probe = t.elapsed();
+        assert!(probe < parse * 20, "probe {probe:?}, parse {parse:?}");
     }
 
     #[test]

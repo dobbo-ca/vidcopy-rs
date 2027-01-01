@@ -863,14 +863,52 @@ fn reserved_hash_type_refused() {
 }
 
 #[test]
-fn hash_past_the_metadata_cap_refused() {
+fn hash_past_1_mib_of_messages_checked() {
     let _g = serial();
-    // hevc keeps 1 MiB of messages per picture, each its payload and its struct: the MD5 (49
-    // bytes), the filler (type 3) and the CRC (7 bytes) fill it, or pass it by one byte.
-    let filler = (1 << 20) - 3 * size_of::<hevc::SeiMessage>() - 49 - 7;
-    let with = |n: usize| appended(&[suffix_sei(3, &vec![0xFF; n]), hash(1, 6, 7)]);
-    assert_eq!(with(filler), None);
-    assert_eq!(with(filler + 1), SEI);
+    // A filler (type 3) that alone fills hevc's default 1 MiB: the hash after it is still read.
+    let filler = suffix_sei(3, &vec![0xFF; 1 << 20]);
+    assert_eq!(appended(&[filler.clone(), hash(1, 6, 7)]), None);
+    assert_eq!(appended(&[filler, hash(1, 5, 7)]), SEI);
+}
+
+/// T.35 messages (type 4) the copy refuses: HDR10+, and the Dolby Vision prefix.
+const HDR10_PLUS: [u8; 9] = [0xB5, 0x00, 0x3C, 0x00, 0x01, 0x04, 0x01, 0x55, 0x55];
+const DOLBY_T35: [u8; 5] = [0xB5, 0x00, 0x3B, 0x01, 0x01];
+
+/// 1 MiB of messages on a picture (hevc's default `max_metadata`) does not hide the ones after
+/// it: a type outside the table is still refused, and a persisting one is still carried.
+#[test]
+fn sei_past_the_metadata_cap_is_not_dropped() {
+    let _g = serial();
+    // One filler message (type 3) that fills the 1 MiB with its struct.
+    let filler = vec![0xFF; (1 << 20) - size_of::<hevc::SeiMessage>()];
+    let filler = sei_nal(39, 3, &filler);
+    // Without its MD5 hash (the last NAL unit), as most sources are: `strict_sei` refuses a hash
+    // past the cap, which hides the drop.
+    let before = |extra: &[&[u8]]| {
+        let front = extra.concat();
+        edited_src(1, |s| {
+            let (at, _) = *nals(s).last().unwrap();
+            assert_eq!(s[at] >> 1, 40, "suffix SEI");
+            *s = [&front[..], &s[..at - 4]].concat();
+        })
+    };
+    let transfer = sei_nal(39, 147, &[18]);
+    let carried = |nals: &[&[u8]]| {
+        let c = copy(&before(nals), &cap360()).unwrap();
+        sync_and_private(&c, &[147, 18])
+    };
+    let refused = |nals: &[&[u8]]| copy(&before(nals), &cap360()).err();
+    let (plus, dolby) = (sei_nal(39, 4, &HDR10_PLUS), sei_nal(39, 4, &DOLBY_T35));
+    let dv = Some(Error::Unsupported(Unsupported::DolbyVision));
+    assert_eq!(refused(&[&filler]), None);
+    assert_eq!((refused(&[&plus]), refused(&[&dolby])), (SEI, dv));
+    let hidden = (
+        refused(&[&filler, &plus]),
+        refused(&[&filler, &dolby]),
+        carried(&[&filler, &transfer]),
+    );
+    assert_eq!(hidden, (SEI, dv, carried(&[&transfer])));
 }
 
 #[test]

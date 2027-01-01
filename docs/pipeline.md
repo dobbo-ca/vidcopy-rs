@@ -214,7 +214,7 @@ The decode share is for the largest stream of Level 5.1 or 5.2. hevc charges the
 keeps as references and the output copies that wait for their turn, at most
 `2 * MaxDpbSize` = 12 pictures together (H.265 A.4.2: 6 at the largest picture size). At
 4096x2176 and 10 bits, with the motion and block data, that is 323.0 MiB, plus the coded data of
-one picture and at most 1 MiB of SEI messages for each picture not yet output. A source of
+one picture and the SEI messages of each picture not yet output. A source of
 Level 6 or above that needs more is `LimitExceeded`.
 
 h264-rs documents a peak of 216 MB for the largest stream of Level 5.2; a stream that does not
@@ -349,8 +349,7 @@ messages after the fault.
 A decoded picture hash (132 in a suffix SEI NAL unit) that cannot be checked is `Unsupported(Sei)`
 too, also from `strict_sei`: two hashes of one `hash_type` with different values on a picture, a
 hash without a picture (before the first slice of a sample, or after an end of sequence), a length
-that is not one value per plane, a `hash_type` above 2, and a hash past the 1 MiB of messages hevc
-keeps per picture. Hashes of different types and exact repeats are dropped as above; a suffix SEI
+that is not one value per plane, and a `hash_type` above 2. Hashes of different types and exact repeats are dropped as above; a suffix SEI
 in the `hvcC` has no picture and is not read.
 
 The time code goes into the private type only: av1-rs does not write `metadata_type` 5
