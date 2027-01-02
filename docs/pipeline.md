@@ -13,8 +13,8 @@ Vision 8.4 source gives an AV1 Dolby Vision 10.4 copy (Dolby Vision, below). The
 ## Dependencies
 
 The six crates are git dependencies pinned by `rev` (`Cargo.toml`); the only crates.io crate in
-the tree is `rayon`, through yuvscale. av1-rs pins an older isobmff-rs rev, so the tree holds
-two isobmff copies; hevc-rs pins the same rev, and a bump moves both. h264-rs (H.264,
+the tree is `rayon`, through yuvscale. av1-rs and hevc-rs pin the same isobmff-rs rev, so the
+tree holds one isobmff copy, and a bump moves all three. h264-rs (H.264,
 `avc1`) has no dependencies; vidgate-rs takes the same rev. av1-rs is built with
 its `unstable-video` feature, the video encoder (`VideoEncoder`), whose API may change in any
 av1-rs release; the rev pin holds it. dovi-rs (Dolby Vision RPUs, no dependencies) is pinned at
@@ -77,7 +77,7 @@ One reader serves every walk; nothing grows with the length of the source.
    cannot copy (Errors, below), then the `esds` of each `mp4a` track is read (Probe, below), and
    the raw boxes and the `tref` of every track by `RawHead::read`. Then the sample entry children,
    the SPS of the `hvcC` (4:2:0, 8 or 10 bits, Main, Main 10, Main Intra or Main 10 Intra) or of the
-   `avcC` (what h264-rs decodes: 8-bit 4:2:0, progressive, Baseline, Main, Extended or High), a VUI with
+   `avcC` (what this crate takes of what h264-rs decodes: 8-bit 4:2:0, progressive, Baseline, Main, Extended or High), a VUI with
    allowed colour codes that the entry's `colr` agrees with, the entry's width and height, a
    short side in `16..=2160`).
 3. Walk A, presentation order: `timing::end` and the rate classifier.
@@ -255,7 +255,7 @@ start with an IDR picture uses a 16-frame buffer until the first one and may not
 | HEVC: `hvcC` bytes 1..13 (ISO/IEC 14496-15 8.3.3.1: `general_profile_space`, `general_tier_flag` and `general_profile_idc` in byte 1, the compatibility flags in bytes 2..6, the 48 constraint flags in bytes 6..12, `general_level_idc` in byte 12) other than the SPS's | `SampleEntryBox` |
 | HEVC: none of Main, Main 10 (H.265 A.3.2, A.3.3), Main Intra or Main 10 Intra (A.3.5, Table A.2) from the SPS: `general_profile_idc` 1 or flag[1], 2 or flag[2], or 4 or flag[4] with the constraint flags `max_12bit` to `one_picture_only` equal to the Main Intra or Main 10 Intra row (`lower_bit_rate` either); not 4:2:0; luma and chroma depths that differ or are not 8 or 10 | `ChromaOrDepth` |
 | H.264: a `profile_idc` other than 66, 77, 88 and 100 (High 10, 4:2:2 and 4:4:4 are profiles of their own), High with a chroma format or depth other than 8-bit 4:2:0 | `ChromaOrDepth` |
-| H.264: interlace (`frame_mbs_only_flag` 0), FMO, SP and SI slices, data partitioning, an SVC, MVC or auxiliary picture NAL unit (walk C for the last three) | `Codec` |
+| H.264: interlace (`frame_mbs_only_flag` 0; h264-rs decodes it, vidcopy refuses it: the `avcC` record's first SPS, then every picture in walk C), FMO, SP and SI slices, data partitioning, an SVC, MVC or auxiliary picture NAL unit (walk C for the last three) | `Codec` |
 | H.264: a picture timing SEI message with a clock timestamp, or a malformed SEI NAL unit (walk C) | `Sei` |
 | more than 1 MiB of SEI NAL units in a sample, counted with the samples without a slice before it, before they are decoded (walk C) | `Sei` |
 | H.264: a picture that its slices do not cover (walk C) | `Malformed` |

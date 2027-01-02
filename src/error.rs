@@ -515,7 +515,6 @@ mod tests {
             (E::Unsupported("profile_idc"), chroma),
             (E::Unsupported("chroma_format_idc"), chroma),
             (E::Unsupported("bit depth"), chroma),
-            (E::Unsupported("interlace"), code(Unsupported::Codec)),
             (E::Unsupported("FMO"), code(Unsupported::Codec)),
             (
                 E::Unsupported("pic_timing clock timestamp"),
