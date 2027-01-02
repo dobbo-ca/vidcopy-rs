@@ -1055,12 +1055,26 @@ fn h264_refused() {
         code(&fixture("h264_hi10.mov")),
         Some(Error::Unsupported(Unsupported::ChromaOrDepth))
     );
-    // Interlace is the decoder's refusal: an interlaced `fiel`, if the muxer wrote one, is made
-    // progressive here, so the probe does not refuse the entry first.
+    // vidcopy refuses interlace, the decoder takes it: an interlaced `fiel`, if the muxer wrote
+    // one, is made progressive here, so the probe does not refuse the entry first.
     let mut f = fixture("h264_i.mov");
     if let Some(at) = f.windows(4).rposition(|w| w == b"fiel") {
         f[at + 4..at + 6].copy_from_slice(&[1, 0]);
     }
+    assert_eq!(code(&f), Some(Error::Unsupported(Unsupported::Codec)));
+    // A progressive SPS before it in the record, with the same id: the probe reads that one and
+    // the decoder the interlaced one, so the pictures are refused.
+    let avcc = child_box(&f, b"avcC");
+    let (at, entry) = entry_child(&f, b"avcC");
+    let slices = child_box(&fixture("h264_slices.mov"), b"avcC");
+    // The box header (8), the record's first 5 bytes, the SPS count, then the first SPS's length.
+    let sps = 16 + usize::from(u16::from_be_bytes([slices[14], slices[15]]));
+    let mut both = [&avcc[..14], &slices[14..sps], &avcc[14..]].concat();
+    both[13] += 1;
+    let n = both.len() as u32;
+    both[..4].copy_from_slice(&n.to_be_bytes());
+    resize_entry(&mut f, entry, both.len() as i64 - avcc.len() as i64);
+    f.splice(at..at + avcc.len(), both);
     assert_eq!(code(&f), Some(Error::Unsupported(Unsupported::Codec)));
     // The second picture without its second slice: not copied with a hole.
     let f = edited_file("h264_slices.mov", 1, |s| {

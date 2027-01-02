@@ -64,7 +64,7 @@ its fixture stage needs these exact versions too: the Debian packages above and 
 | `h264_slices.mov` | 320x180 at 30, 3 frames, two slices a picture, cropped from 192 coded rows | 3 frames, codes 1, 1, 1; also with its second picture's second slice removed (`Malformed`), and with the other codec's record or a `dvvC` added to the entry (`SampleEntryBox`, `DolbyVision`) |
 | `h264_rot.mov` | `h264_slices.mov` with a `tkhd` matrix of 90 degrees | the copy keeps the matrix |
 | `h264_hi10.mov` | High 10 | `ChromaOrDepth` |
-| `h264_i.mov` | interlaced (MBAFF) | `Codec` |
+| `h264_i.mov` | interlaced (MBAFF) | `Codec`; also with the SPS of `h264_slices.mov` before its own in the `avcC`, so only its pictures show it |
 | `h264_gap.mov` | 320x180 at 30, 3 frames, closed GOP, decode order I P B | copies; with its P sample taken out of the media data and sample tables, `Malformed("frame_num gap")` |
 | `h264_open.mov` | 320x180 at 30, 8 frames, open GOPs of 4 with B-frames | copies; cut at its second I picture, `Codec` |
 | `h264_sar.mov` | 320x180 at 30, 3 frames, sample aspect ratio 4:3 in the VUI and `pasp` | the copy keeps `pasp`; without it, or with one of 1:1, `SampleEntryBox` |
